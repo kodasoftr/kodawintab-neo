@@ -1,6 +1,8 @@
 package com.example.koda.engine
 
 import android.content.Context
+import android.net.LocalSocket
+import android.net.LocalSocketAddress
 import android.os.Process
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -22,10 +24,17 @@ enum class AdbTransportMode {
     WIFI_NETWORK
 }
 
+enum class DualEngineMode(val label: String) {
+    OWN_ENGINE("Engine Própria (Play Store)"),
+    PRIVILEGED_ADB("Motor ADB Shell Privilegiado")
+}
+
 data class KodaEngineState(
     val isActive: Boolean = false,
     val coreEngineActive: Boolean = false,
     val permanentlyActivated: Boolean = false,
+    val dualMode: DualEngineMode = DualEngineMode.OWN_ENGINE,
+    val ipcTransportLabel: String = "Engine Local",
     val serverUid: Int = -1,
     val serverPid: Int = -1,
     val canInjectEvents: Boolean = false,
@@ -38,6 +47,7 @@ data class KodaEngineState(
     val keepTerminalOpenMode: Boolean = false,
     val adbConnectCommand: String = "",
     val adbCommand: String = "",
+    val nativeDaemonCommand: String = "",
     val lastCheckMessage: String = "Pronto para Ativação Única do Motor Principal (sem PC)",
     val lastErrorName: String? = null,
     val lastErrorReason: String? = null,
@@ -67,9 +77,10 @@ data class StylusSample(
 )
 
 /**
- * App-side IPC client for Koda Engine over 127.0.0.1 TCP loopback.
- * Token-free ADB bootstrap command works cleanly on Windows CMD, PowerShell, Linux, macOS,
- * and all Android 10-15 devices without SELinux unix_socket denial.
+ * Dual-Mode IPC client for Koda Engine supporting:
+ * 1) Abstract Unix Domain Socket (`@koda_engine`) preferred connection
+ * 2) Loopback TCP (`127.0.0.1:47291`) fallback
+ * 3) Own Engine standalone mode without requiring PC/root.
  */
 class KodaEngineClient(private val context: Context) {
 
@@ -79,13 +90,29 @@ class KodaEngineClient(private val context: Context) {
     private val _state = MutableStateFlow(buildInitialState())
     val state: StateFlow<KodaEngineState> = _state.asStateFlow()
 
-    @Volatile private var socket: Socket? = null
+    @Volatile private var tcpSocket: Socket? = null
+    @Volatile private var localSocket: LocalSocket? = null
     @Volatile private var input: DataInputStream? = null
     @Volatile private var output: DataOutputStream? = null
+    @Volatile private var isConnectedFlag: Boolean = false
     private val ioLock = Any()
 
     fun isPermanentlyActivated(): Boolean =
         prefs.getBoolean(KEY_ADB_PERMANENTLY_ACTIVATED, false)
+
+    fun setDualMode(mode: DualEngineMode) {
+        prefs.edit().putString(KEY_DUAL_MODE, mode.name).apply()
+        _state.value = _state.value.copy(
+            dualMode = mode,
+            lastCheckMessage = if (mode == DualEngineMode.PRIVILEGED_ADB && _state.value.isActive) {
+                "Modo ADB Shell Privilegiado ativo (UID ${_state.value.serverUid})"
+            } else if (mode == DualEngineMode.OWN_ENGINE) {
+                "Modo Engine Própria ativo · USB OTG + Accessibility + Presentation"
+            } else {
+                "Modo ADB Privilegiado selecionado · aguarda Pareamento Sem Fio ou Comando ADB"
+            }
+        )
+    }
 
     fun syncPermanentActivationFromPrefs() {
         val perm = isPermanentlyActivated()
@@ -107,10 +134,6 @@ class KodaEngineClient(private val context: Context) {
         }
     }
 
-    /**
-     * One-tap single activation of Koda Core Engine directly on the device,
-     * without requiring a PC, USB debugging, or Developer Options.
-     */
     fun activateSingleEngine(): KodaEngineState {
         val uid = Process.myUid()
         val pid = Process.myPid()
@@ -133,13 +156,6 @@ class KodaEngineClient(private val context: Context) {
         return updated
     }
 
-    /**
-     * Autonomous standalone elevation engine:
-     * 1) Enables OTG + Accessibility global cursor + Overlay engine immediately without PC.
-     * 2) Probes if KodaShellServer is already running (e.g. from prior PC/Wireless ADB).
-     * 3) If device has local root binary (`su`), automatically spawns KodaShellServer daemon on-device
-     *    without needing a PC cable, falling back gracefully on unrooted devices.
-     */
     suspend fun activateStandaloneWithAutoProbe(): KodaEngineState = withContext(Dispatchers.IO) {
         val base = activateSingleEngine()
         val verified = verifyConnection()
@@ -154,6 +170,7 @@ class KodaEngineClient(private val context: Context) {
                 runCatching { grantOverlayPermissionViaAdb() }
                 return@withContext rechecked.copy(
                     coreEngineActive = true,
+                    dualMode = DualEngineMode.PRIVILEGED_ADB,
                     lastCheckMessage = "Koda Core Engine + Daemon Shell Autônomo ativo sem PC (UID ${rechecked.serverUid})"
                 ).also { _state.value = it }
             }
@@ -182,9 +199,12 @@ class KodaEngineClient(private val context: Context) {
         val savedPerm = prefs.getBoolean(KEY_ADB_PERMANENTLY_ACTIVATED, false)
         val savedSingle = prefs.getBoolean(KEY_SINGLE_ENGINE_ACTIVATED, false)
         val savedUid = prefs.getInt(KEY_SERVER_UID, -1)
+        val savedDualName = prefs.getString(KEY_DUAL_MODE, DualEngineMode.OWN_ENGINE.name)
+        val dualMode = DualEngineMode.entries.firstOrNull { it.name == savedDualName } ?: DualEngineMode.OWN_ENGINE
         return KodaEngineState(
             coreEngineActive = savedSingle || savedPerm,
             permanentlyActivated = savedPerm,
+            dualMode = dualMode,
             serverUid = savedUid,
             apkPath = resolvedApkPath,
             localIpAddress = ip,
@@ -198,6 +218,7 @@ class KodaEngineClient(private val context: Context) {
                 wifiPort = port,
                 keepTerminalOpen = false
             ),
+            nativeDaemonCommand = buildNativeRustDaemonCommand(AdbTransportMode.USB, ip, port),
             lastCheckMessage = if (savedPerm) {
                 "Koda Core Engine Ativa · Ativação Única permanente liberada"
             } else {
@@ -246,6 +267,11 @@ class KodaEngineClient(private val context: Context) {
                 ipAddress = base.localIpAddress,
                 wifiPort = safePort,
                 keepTerminalOpen = base.keepTerminalOpenMode
+            ),
+            nativeDaemonCommand = buildNativeRustDaemonCommand(
+                transportMode = base.transportMode,
+                ipAddress = base.localIpAddress,
+                wifiPort = safePort
             )
         )
     }
@@ -253,19 +279,15 @@ class KodaEngineClient(private val context: Context) {
     fun enterDiagnosticMode() {
         _state.value = _state.value.copy(
             diagnosticModeEntered = true,
-            lastCheckMessage = "Modo Diagnóstico local ativo (injeção global aguarda ADB)"
+            lastCheckMessage = "Modo Diagnóstico local ativo"
         )
     }
 
     suspend fun verifyConnection(): KodaEngineState = withContext(Dispatchers.IO) {
         synchronized(ioLock) {
-            // Fast-path: if already connected and alive via CMD_PING, do NOT tear down live USB streams!
-            val existingSock = socket
             val existingOut = output
             val existingIn = input
-            if (existingSock != null && existingSock.isConnected && !existingSock.isClosed &&
-                existingOut != null && existingIn != null
-            ) {
+            if (isConnectedFlag && existingOut != null && existingIn != null) {
                 val pingOk = runCatching {
                     existingOut.writeByte(KodaEngineProtocol.CMD_PING.toInt())
                     existingOut.flush()
@@ -282,36 +304,57 @@ class KodaEngineClient(private val context: Context) {
 
             closeInternal()
             try {
-                val sock = Socket()
-                sock.connect(
-                    InetSocketAddress(
-                        InetAddress.getByName(KodaEngineProtocol.SERVER_HOST),
-                        KodaEngineProtocol.SERVER_PORT
-                    ),
-                    800
-                )
-                sock.tcpNoDelay = true
-                sock.soTimeout = 1500
-                val outStream = DataOutputStream(BufferedOutputStream(sock.getOutputStream(), 2048))
-                val inStream = DataInputStream(BufferedInputStream(sock.getInputStream(), 2048))
+                var transportLabel = "TCP 127.0.0.1:${KodaEngineProtocol.SERVER_PORT}"
+                var inStream: DataInputStream? = null
+                var outStream: DataOutputStream? = null
 
-                outStream.writeByte(KodaEngineProtocol.CMD_HANDSHAKE.toInt())
-                outStream.writeUTF("")
-                outStream.writeUTF(context.packageName)
-                outStream.flush()
+                // Try abstract Unix Domain Socket (@koda_engine) first, fallback to 127.0.0.1 TCP
+                val udsAttempt = runCatching {
+                    val ls = LocalSocket()
+                    ls.connect(LocalSocketAddress(KodaEngineProtocol.UNIX_SOCKET_NAME, LocalSocketAddress.Namespace.ABSTRACT))
+                    ls.soTimeout = 1500
+                    localSocket = ls
+                    transportLabel = "Unix Socket @${KodaEngineProtocol.UNIX_SOCKET_NAME}"
+                    outStream = DataOutputStream(BufferedOutputStream(ls.outputStream, 2048))
+                    inStream = DataInputStream(BufferedInputStream(ls.inputStream, 2048))
+                }
 
-                val status = inStream.readByte()
+                if (udsAttempt.isFailure || inStream == null || outStream == null) {
+                    localSocket = null
+                    val sock = Socket()
+                    sock.connect(
+                        InetSocketAddress(
+                            InetAddress.getByName(KodaEngineProtocol.SERVER_HOST),
+                            KodaEngineProtocol.SERVER_PORT
+                        ),
+                        800
+                    )
+                    sock.tcpNoDelay = true
+                    sock.soTimeout = 1500
+                    tcpSocket = sock
+                    transportLabel = "TCP 127.0.0.1:${KodaEngineProtocol.SERVER_PORT}"
+                    outStream = DataOutputStream(BufferedOutputStream(sock.getOutputStream(), 2048))
+                    inStream = DataInputStream(BufferedInputStream(sock.getInputStream(), 2048))
+                }
+
+                val outS = outStream!!
+                val inS = inStream!!
+                outS.writeByte(KodaEngineProtocol.CMD_HANDSHAKE.toInt())
+                outS.writeUTF("")
+                outS.writeUTF(context.packageName)
+                outS.flush()
+
+                val status = inS.readByte()
                 if (status == KodaEngineProtocol.STATUS_OK) {
-                    val uid = inStream.readInt()
-                    val pid = inStream.readInt()
-                    val canInject = inStream.readBoolean()
-                    val canMonitor = inStream.readBoolean()
+                    val uid = inS.readInt()
+                    val pid = inS.readInt()
+                    val canInject = inS.readBoolean()
+                    val canMonitor = inS.readBoolean()
 
-                    socket = sock
-                    input = inStream
-                    output = outStream
+                    input = inS
+                    output = outS
+                    isConnectedFlag = true
 
-                    // Persist permanent activation so user never needs to run ADB again
                     prefs.edit()
                         .putBoolean(KEY_ADB_PERMANENTLY_ACTIVATED, true)
                         .putInt(KEY_SERVER_UID, uid)
@@ -320,22 +363,24 @@ class KodaEngineClient(private val context: Context) {
                     val updated = _state.value.copy(
                         isActive = true,
                         permanentlyActivated = true,
+                        dualMode = DualEngineMode.PRIVILEGED_ADB,
+                        ipcTransportLabel = transportLabel,
                         serverUid = uid,
                         serverPid = pid,
                         canInjectEvents = canInject,
                         canMonitorProcesses = canMonitor,
                         lastErrorName = null,
                         lastErrorReason = null,
-                        lastCheckMessage = "Privilégios ADB ativos e permanentes (UID $uid · PID $pid)"
+                        lastCheckMessage = "ADB Privilegiado ativo ($transportLabel · UID $uid · PID $pid)"
                     )
                     _state.value = updated
                     return@withContext updated
                 } else {
-                    sock.close()
+                    closeInternal()
                     val updated = _state.value.copy(
                         isActive = false,
                         lastErrorName = "KodaPackageMismatchException",
-                        lastErrorReason = "O servidor respondeu, mas está bloqueado para outro pacote. Execute o comando ADB exibido na tela novamente.",
+                        lastErrorReason = "O servidor respondeu, mas está bloqueado para outro pacote.",
                         lastCheckMessage = "Falha na validação com servidor shell."
                     )
                     _state.value = updated
@@ -348,19 +393,15 @@ class KodaEngineClient(private val context: Context) {
                 val friendlyReason = when {
                     rawMsg.contains("ECONNREFUSED", ignoreCase = true) ||
                         rawMsg.contains("Connection refused", ignoreCase = true) ->
-                        "O servidor privilegiado (KodaShellServer) ainda não está rodando na porta ${KodaEngineProtocol.SERVER_PORT}. Copie o comando ADB (USB ou Wi-Fi) e cole no Prompt de Comando do PC — deve retornar 'adb command success'."
-                    rawMsg.contains("EACCES", ignoreCase = true) ||
-                        rawMsg.contains("EPERM", ignoreCase = true) ->
-                        "Sem permissão de rede local para conectar ao loopback (${Process.myUid()}). Reinstale o app atualizado."
-                    rawMsg.contains("timed out", ignoreCase = true) ->
-                        "Tempo limite esgotado tentando conectar em 127.0.0.1:${KodaEngineProtocol.SERVER_PORT}."
+                        "Daemon Shell não detectado em @koda_engine / 127.0.0.1:${KodaEngineProtocol.SERVER_PORT}. Use Wireless ADB no app ou execute o comando ADB no PC."
                     else ->
-                        "Não foi possível conectar à Koda Engine ($rawMsg). Execute o comando ADB no PC e aguarde 'adb command success'."
+                        "Não foi possível conectar ao Daemon Shell ($rawMsg). Use o Modo Engine Própria ou inicie via ADB."
                 }
                 val perm = isPermanentlyActivated()
                 val updated = _state.value.copy(
                     isActive = false,
                     permanentlyActivated = perm,
+                    ipcTransportLabel = "Engine Local",
                     serverUid = if (perm) prefs.getInt(KEY_SERVER_UID, 2000) else -1,
                     serverPid = -1,
                     canInjectEvents = false,
@@ -368,9 +409,9 @@ class KodaEngineClient(private val context: Context) {
                     lastErrorName = if (perm) null else "$exName (${rawMsg.take(48)})",
                     lastErrorReason = if (perm) null else friendlyReason,
                     lastCheckMessage = if (perm) {
-                        "Modo USB OTG Direto · Privilégios permanentes e Overlay restaurados"
+                        "Modo Engine Própria OTG · Privilégios locais restaurados"
                     } else {
-                        "Servidor ADB não detectado (UID local ${Process.myUid()})."
+                        "Daemon Shell ADB inativo (UID local ${Process.myUid()})."
                     }
                 )
                 _state.value = updated
@@ -473,6 +514,73 @@ class KodaEngineClient(private val context: Context) {
         }
     }
 
+    fun setOtgPowerRole(role: String): Boolean {
+        if (!_state.value.isActive) return false
+        synchronized(ioLock) {
+            val out = output ?: return false
+            val inp = input ?: return false
+            return try {
+                out.writeByte(KodaEngineProtocol.CMD_SET_OTG_POWER_ROLE.toInt())
+                out.writeUTF(role)
+                out.flush()
+                inp.readByte() == KodaEngineProtocol.STATUS_OK
+            } catch (_: Throwable) {
+                false
+            }
+        }
+    }
+
+    fun forceExternalDisplayMode(displayId: Int, widthPx: Int, heightPx: Int, dpi: Int, hz: Float): Boolean {
+        if (!_state.value.isActive) return false
+        synchronized(ioLock) {
+            val out = output ?: return false
+            val inp = input ?: return false
+            return try {
+                out.writeByte(KodaEngineProtocol.CMD_FORCE_DISPLAY_MODE.toInt())
+                out.writeInt(displayId)
+                out.writeInt(widthPx)
+                out.writeInt(heightPx)
+                out.writeInt(dpi)
+                out.writeFloat(hz)
+                out.flush()
+                inp.readByte() == KodaEngineProtocol.STATUS_OK
+            } catch (_: Throwable) {
+                false
+            }
+        }
+    }
+
+    fun setAndroidDesktopMode(enabled: Boolean): Boolean {
+        if (!_state.value.isActive) return false
+        synchronized(ioLock) {
+            val out = output ?: return false
+            val inp = input ?: return false
+            return try {
+                out.writeByte(KodaEngineProtocol.CMD_SET_DESKTOP_MODE.toInt())
+                out.writeBoolean(enabled)
+                out.flush()
+                inp.readByte() == KodaEngineProtocol.STATUS_OK
+            } catch (_: Throwable) {
+                false
+            }
+        }
+    }
+
+    fun grantUsbfsAccess(): Boolean {
+        if (!_state.value.isActive) return false
+        synchronized(ioLock) {
+            val out = output ?: return false
+            val inp = input ?: return false
+            return try {
+                out.writeByte(KodaEngineProtocol.CMD_GRANT_USBFS_ACCESS.toInt())
+                out.flush()
+                inp.readByte() == KodaEngineProtocol.STATUS_OK
+            } catch (_: Throwable) {
+                false
+            }
+        }
+    }
+
     fun queryActiveForegroundPackages(): Set<String>? {
         if (!_state.value.isActive) return null
         synchronized(ioLock) {
@@ -520,9 +628,7 @@ class KodaEngineClient(private val context: Context) {
         }
         val pixels = IntArray(w * h)
         scaled.getPixels(pixels, 0, w, 0, 0, w, h)
-        if (scaled !== bitmap) {
-            scaled.recycle()
-        }
+        if (scaled !== bitmap) scaled.recycle()
         val bytes = ByteArray(pixels.size * 4)
         for (i in pixels.indices) {
             val c = pixels[i]
@@ -607,9 +713,7 @@ class KodaEngineClient(private val context: Context) {
                 val safe = packages.take(256)
                 out.writeByte(KodaEngineProtocol.CMD_REGISTER_ROUTED_APPS.toInt())
                 out.writeInt(safe.size)
-                for (p in safe) {
-                    out.writeUTF(p)
-                }
+                for (p in safe) out.writeUTF(p)
                 out.flush()
                 inp.readByte() == KodaEngineProtocol.STATUS_OK
             } catch (_: Throwable) {
@@ -636,9 +740,7 @@ class KodaEngineClient(private val context: Context) {
     }
 
     fun closeConnection() {
-        synchronized(ioLock) {
-            closeInternal()
-        }
+        synchronized(ioLock) { closeInternal() }
     }
 
     private fun markDisconnected() {
@@ -647,19 +749,23 @@ class KodaEngineClient(private val context: Context) {
         _state.value = _state.value.copy(
             isActive = false,
             permanentlyActivated = perm,
+            ipcTransportLabel = "Engine Local",
             lastErrorName = if (perm) null else "SocketDisconnectedException",
-            lastErrorReason = if (perm) null else "A conexão com o processo Shell (KodaShellServer) foi encerrada pelo sistema.",
+            lastErrorReason = if (perm) null else "A conexão com o processo Shell foi encerrada pelo sistema.",
             lastCheckMessage = if (perm) {
-                "Ativação ADB permanente salva · reconectando..."
+                "Ativação permanente salva · reconectando..."
             } else {
-                "Conexão com Koda Engine perdida. Reative via ADB."
+                "Conexão com Daemon Shell perdida."
             }
         )
     }
 
     private fun closeInternal() {
-        runCatching { socket?.close() }
-        socket = null
+        isConnectedFlag = false
+        runCatching { localSocket?.close() }
+        runCatching { tcpSocket?.close() }
+        localSocket = null
+        tcpSocket = null
         input = null
         output = null
     }
@@ -669,11 +775,8 @@ class KodaEngineClient(private val context: Context) {
         private const val KEY_ADB_PERMANENTLY_ACTIVATED = "adb_permanently_activated"
         private const val KEY_SINGLE_ENGINE_ACTIVATED = "single_engine_activated"
         private const val KEY_SERVER_UID = "adb_server_uid"
-        /**
-         * Clean, token-free ADB command without quotes, pipes, `$()`, `;`, or `&` so it works
-         * identically in Windows CMD (`platform-tools`), PowerShell, Linux, and macOS.
-         * `--daemon` self-detaches in the background and prints "adb command success" back to PC.
-         */
+        private const val KEY_DUAL_MODE = "dual_engine_mode"
+
         fun buildAdbBootstrapCommand(
             packageName: String,
             apkPath: String = "/data/app/base.apk",
@@ -690,6 +793,19 @@ class KodaEngineClient(private val context: Context) {
             val safeApk = apkPath.ifBlank { "/data/app/base.apk" }
             val modeFlag = if (keepTerminalOpen) "--child" else "--daemon"
             return "$targetPrefix CLASSPATH=$safeApk app_process /system/bin com.example.koda.engine.KodaShellServer $modeFlag --pkg=$packageName"
+        }
+
+        fun buildNativeRustDaemonCommand(
+            transportMode: AdbTransportMode = AdbTransportMode.USB,
+            ipAddress: String = "192.168.1.100",
+            wifiPort: String = "5555"
+        ): String {
+            val targetPrefix = if (transportMode == AdbTransportMode.WIFI_NETWORK) {
+                "adb -s $ipAddress:$wifiPort"
+            } else {
+                "adb"
+            }
+            return "$targetPrefix shell /data/local/tmp/koda_daemon --uds ${KodaEngineProtocol.UNIX_SOCKET_NAME} --port ${KodaEngineProtocol.SERVER_PORT}"
         }
 
         fun detectLocalWifiIp(): String {

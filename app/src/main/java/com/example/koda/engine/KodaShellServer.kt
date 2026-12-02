@@ -22,6 +22,8 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import android.graphics.Bitmap
+import android.net.LocalServerSocket
+import android.net.LocalSocket
 import android.view.PointerIcon
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -45,6 +47,7 @@ object KodaShellServer {
     private val startTimeMs = SystemClock.elapsedRealtime()
     @Volatile private var keepRunning = true
     @Volatile private var serverSocket: ServerSocket? = null
+    @Volatile private var unixServerSocket: LocalServerSocket? = null
 
     private var inputManagerInstance: Any? = null
     private var injectInputEventMethod: Method? = null
@@ -236,16 +239,42 @@ object KodaShellServer {
         System.out.flush()
 
         val executor = Executors.newCachedThreadPool()
+
+        // Optional abstract Unix Domain Socket listener (@koda_engine) in addition to 127.0.0.1 TCP
+        executor.execute {
+            runCatching {
+                val localSrv = LocalServerSocket(KodaEngineProtocol.UNIX_SOCKET_NAME)
+                unixServerSocket = localSrv
+                while (keepRunning) {
+                    val localClient: LocalSocket = localSrv.accept()
+                    executor.execute {
+                        handleStream(
+                            rawIn = localClient.inputStream,
+                            rawOut = localClient.outputStream,
+                            onClose = { runCatching { localClient.close() } }
+                        )
+                    }
+                }
+            }
+        }
+
         while (keepRunning) {
             try {
                 val client = activeSock.accept()
                 client.tcpNoDelay = true
                 client.keepAlive = true
-                executor.execute { handleClient(client) }
+                executor.execute {
+                    handleStream(
+                        rawIn = client.getInputStream(),
+                        rawOut = client.getOutputStream(),
+                        onClose = { runCatching { client.close() } }
+                    )
+                }
             } catch (_: Throwable) {
                 if (!keepRunning) break
             }
         }
+        runCatching { unixServerSocket?.close() }
         runCatching { activeSock.close() }
     }
 
@@ -629,17 +658,22 @@ object KodaShellServer {
         }
     }
 
-    private fun handleClient(socket: Socket) {
+    private fun handleStream(
+        rawIn: java.io.InputStream,
+        rawOut: java.io.OutputStream,
+        onClose: () -> Unit
+    ) {
         var authenticated = false
         try {
-            val input = DataInputStream(BufferedInputStream(socket.getInputStream(), 8192))
-            val output = DataOutputStream(BufferedOutputStream(socket.getOutputStream(), 2048))
+            val input = DataInputStream(BufferedInputStream(rawIn, 8192))
+            val output = DataOutputStream(BufferedOutputStream(rawOut, 2048))
 
             while (keepRunning) {
                 val cmd = input.readByte()
                 when (cmd) {
                     KodaEngineProtocol.CMD_SHUTDOWN -> {
                         keepRunning = false
+                        runCatching { unixServerSocket?.close() }
                         runCatching { serverSocket?.close() }
                         break
                     }
@@ -1087,6 +1121,92 @@ object KodaShellServer {
                         output.flush()
                     }
 
+                    KodaEngineProtocol.CMD_SET_OTG_POWER_ROLE -> {
+                        val roleName = input.readUTF()
+                        if (!authenticated) {
+                            output.writeByte(KodaEngineProtocol.STATUS_ERR_AUTH.toInt())
+                            output.flush()
+                            continue
+                        }
+                        val ok = applyOtgPowerRoleSysfs(roleName)
+                        output.writeByte(if (ok) KodaEngineProtocol.STATUS_OK.toInt() else KodaEngineProtocol.STATUS_ERR_INJECT.toInt())
+                        output.flush()
+                    }
+
+                    KodaEngineProtocol.CMD_FORCE_DISPLAY_MODE -> {
+                        val dispId = input.readInt()
+                        val w = input.readInt().coerceIn(320, 7680)
+                        val h = input.readInt().coerceIn(320, 4320)
+                        val dpi = input.readInt().coerceIn(96, 640)
+                        val hz = input.readFloat().coerceIn(24f, 240f)
+                        if (!authenticated) {
+                            output.writeByte(KodaEngineProtocol.STATUS_ERR_AUTH.toInt())
+                            output.flush()
+                            continue
+                        }
+                        val ok = applyForcedDisplayMode(dispId, w, h, dpi, hz)
+                        output.writeByte(if (ok) KodaEngineProtocol.STATUS_OK.toInt() else KodaEngineProtocol.STATUS_ERR_INJECT.toInt())
+                        output.flush()
+                    }
+
+                    KodaEngineProtocol.CMD_SET_DESKTOP_MODE -> {
+                        val enabled = input.readBoolean()
+                        if (!authenticated) {
+                            output.writeByte(KodaEngineProtocol.STATUS_ERR_AUTH.toInt())
+                            output.flush()
+                            continue
+                        }
+                        val ok = applyAndroidDesktopMode(enabled)
+                        output.writeByte(if (ok) KodaEngineProtocol.STATUS_OK.toInt() else KodaEngineProtocol.STATUS_ERR_INJECT.toInt())
+                        output.flush()
+                    }
+
+                    KodaEngineProtocol.CMD_GRANT_USBFS_ACCESS -> {
+                        if (!authenticated) {
+                            output.writeByte(KodaEngineProtocol.STATUS_ERR_AUTH.toInt())
+                            output.flush()
+                            continue
+                        }
+                        val ok = grantUsbfsPermissions()
+                        output.writeByte(if (ok) KodaEngineProtocol.STATUS_OK.toInt() else KodaEngineProtocol.STATUS_ERR_INJECT.toInt())
+                        output.flush()
+                    }
+
+                    KodaEngineProtocol.CMD_DISPATCH_UINPUT -> {
+                        val toolType = input.readInt()
+                        val x = input.readFloat()
+                        val y = input.readFloat()
+                        val pressure = input.readFloat()
+                        val dispId = input.readInt()
+                        if (!authenticated) {
+                            output.writeByte(KodaEngineProtocol.STATUS_ERR_AUTH.toInt())
+                            output.flush()
+                            continue
+                        }
+                        val resolvedStylusId = ensureValidStylusDeviceId()
+                        val now = SystemClock.uptimeMillis()
+                        val props = arrayOf(MotionEvent.PointerProperties().apply {
+                            id = 0
+                            this.toolType = toolType
+                        })
+                        val coords = arrayOf(MotionEvent.PointerCoords().apply {
+                            this.x = x
+                            this.y = y
+                            this.pressure = pressure.coerceIn(0f, 1f)
+                            setAxisValue(MotionEvent.AXIS_PRESSURE, pressure.coerceIn(0f, 1f))
+                        })
+                        val action = if (pressure > 0f) MotionEvent.ACTION_MOVE else MotionEvent.ACTION_HOVER_MOVE
+                        val ev = MotionEvent.obtain(
+                            now, now, action, 1, props, coords, 0, 0, 1f, 1f,
+                            resolvedStylusId, 0, InputDevice.SOURCE_STYLUS or InputDevice.SOURCE_TOUCHSCREEN, 0
+                        )
+                        if (dispId > 0) runCatching { motionSetDisplayIdMethod?.invoke(ev, dispId) }
+                        val ok = injectEvent(ev)
+                        ev.recycle()
+                        output.writeByte(if (ok) KodaEngineProtocol.STATUS_OK.toInt() else KodaEngineProtocol.STATUS_ERR_INJECT.toInt())
+                        output.flush()
+                    }
+
                     else -> break
                 }
             }
@@ -1094,8 +1214,56 @@ object KodaShellServer {
             // Client closed cleanly
         } catch (_: Throwable) {
         } finally {
-            runCatching { socket.close() }
+            onClose()
         }
+    }
+
+    private fun applyOtgPowerRoleSysfs(roleName: String): Boolean {
+        val roleCmd = when (roleName) {
+            "SIMULTANEOUS_PD" -> "echo dual > /sys/class/typec/port0/power_role 2>/dev/null; echo 1 > /sys/class/power_supply/usb/input_suspend 2>/dev/null; svc usb setFunctions mtp 2>/dev/null"
+            "HOST_POWER" -> "echo source > /sys/class/typec/port0/power_role 2>/dev/null; echo host > /sys/class/typec/port0/data_role 2>/dev/null"
+            "SINK_CHARGE" -> "echo sink > /sys/class/typec/port0/power_role 2>/dev/null; echo 0 > /sys/class/power_supply/usb/input_suspend 2>/dev/null"
+            else -> "echo dual > /sys/class/typec/port0/power_role 2>/dev/null"
+        }
+        return runCatching {
+            val proc = ProcessBuilder("/system/bin/sh", "-c", roleCmd)
+                .redirectErrorStream(true)
+                .start()
+            proc.waitFor()
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun applyForcedDisplayMode(dispId: Int, w: Int, h: Int, dpi: Int, hz: Float): Boolean {
+        val targetArg = if (dispId > 0) "-d $dispId" else ""
+        val script = "wm size ${w}x${h} $targetArg; wm density $dpi $targetArg; cmd display set-user-preferred-display-mode $w $h ${hz.toInt()} $dispId 2>/dev/null || true"
+        return runCatching {
+            val proc = ProcessBuilder("/system/bin/sh", "-c", script)
+                .redirectErrorStream(true)
+                .start()
+            proc.waitFor() == 0
+        }.getOrDefault(false)
+    }
+
+    private fun applyAndroidDesktopMode(enabled: Boolean): Boolean {
+        val v = if (enabled) "1" else "0"
+        val script = "settings put global force_desktop_mode_on_external_displays $v; settings put global enable_freeform_support $v; settings put global force_resizable_activities $v"
+        return runCatching {
+            val proc = ProcessBuilder("/system/bin/sh", "-c", script)
+                .redirectErrorStream(true)
+                .start()
+            proc.waitFor() == 0
+        }.getOrDefault(false)
+    }
+
+    private fun grantUsbfsPermissions(): Boolean {
+        return runCatching {
+            val proc = ProcessBuilder("/system/bin/sh", "-c", "chmod -R 666 /dev/bus/usb/*/* 2>/dev/null || true")
+                .redirectErrorStream(true)
+                .start()
+            proc.waitFor()
+            true
+        }.getOrDefault(false)
     }
 
     private fun movePackageTaskToDisplay(pkg: String, displayId: Int): Boolean {

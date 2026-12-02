@@ -43,6 +43,8 @@ data class PenDisplayState(
     val autoDetectedHardwareName: String? = null,
     val autoDetectedVidPid: String? = null,
     val selectedPreset: PenDisplayPreset = DEFAULT_PEN_DISPLAY_PRESETS.first(),
+    val targetHz: Float = 60f,
+    val desktopModeEnabled: Boolean = false,
     val virtualDisplayId: Int = -1,
     val lastStylusNormX: Float = 0.5f,
     val lastStylusNormY: Float = 0.5f,
@@ -152,6 +154,25 @@ class PenDisplayEngineManager(
         if (wasActive) {
             startPenDisplaySession()
         }
+    }
+
+    fun forceExternalDisplaySettings(
+        displayId: Int,
+        preset: PenDisplayPreset,
+        hz: Float,
+        desktopMode: Boolean
+    ): Boolean {
+        _state.update { it.copy(selectedPreset = preset, targetHz = hz, desktopModeEnabled = desktopMode) }
+        val okMode = engineClient.forceExternalDisplayMode(displayId, preset.widthPx, preset.heightPx, preset.dpi, hz)
+        val okDesk = engineClient.setAndroidDesktopMode(desktopMode)
+        if (_state.value.isVirtualDisplayActive) {
+            startPenDisplaySession()
+        }
+        return okMode || okDesk
+    }
+
+    fun syncSecondMonitorMetrics(hz: Float, fps: Float, frameTimeMs: Float) {
+        presentation?.updateDisplaySyncStats(hz, fps, frameTimeMs)
     }
 
     fun startPenDisplaySession(): Boolean {

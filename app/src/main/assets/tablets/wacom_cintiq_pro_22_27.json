@@ -1,0 +1,32 @@
+{
+  "id": "wacom_cintiq_pro_22_27",
+  "name": "Wacom Cintiq 22 / Cintiq Pro 24-27 (Pro Pen 3)",
+  "brand": "Wacom",
+  "vendorId": 1386,
+  "productIds": [914, 916, 945, 946],
+  "widthMm": 476.0,
+  "heightMm": 268.0,
+  "maxX": 95200,
+  "maxY": 53600,
+  "maxPressure": 8191,
+  "lpi": 5080,
+  "pollingRateHz": 320,
+  "interfaceNumber": 0,
+  "endpointAddress": 129,
+  "parserType": "WACOM",
+  "initControlTransfers": [
+    {
+      "requestType": 33,
+      "request": 9,
+      "value": 770,
+      "index": 0,
+      "dataHex": "0202"
+    }
+  ],
+  "expressKeysCount": 8,
+  "supportsTilt": true,
+  "isPenDisplay": true,
+  "nativeWidthPx": 2560,
+  "nativeHeightPx": 1440,
+  "nativeDpi": 180
+}

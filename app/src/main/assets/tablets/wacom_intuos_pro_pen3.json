@@ -1,0 +1,29 @@
+{
+  "id": "wacom_intuos_pro_pen3",
+  "name": "Wacom Intuos Pro / Pro Pen 3",
+  "brand": "Wacom",
+  "vendorId": 1386,
+  "productIds": [855, 856, 857, 940],
+  "widthMm": 224.0,
+  "heightMm": 148.0,
+  "maxX": 44800,
+  "maxY": 29600,
+  "maxPressure": 8191,
+  "lpi": 5080,
+  "pollingRateHz": 300,
+  "interfaceNumber": 0,
+  "endpointAddress": 129,
+  "parserType": "WACOM",
+  "initControlTransfers": [
+    {
+      "requestType": 33,
+      "request": 9,
+      "value": 770,
+      "index": 0,
+      "dataHex": "0202"
+    }
+  ],
+  "expressKeysCount": 8,
+  "supportsTilt": true,
+  "isPenDisplay": false
+}

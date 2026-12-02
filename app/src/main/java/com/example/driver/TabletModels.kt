@@ -138,6 +138,14 @@ data class PenBindings(
     )
 )
 
+enum class PressureLevelPreset(val levels: Int, val maxRaw: Int, val label: String) {
+    AUTO(0, 0, "Auto (Hardware)"),
+    LEVEL_2048(2048, 2047, "2.048 Níveis"),
+    LEVEL_4096(4096, 4095, "4.096 Níveis"),
+    LEVEL_8192(8192, 8191, "8.192 Níveis"),
+    LEVEL_16384(16384, 16383, "16.384 Níveis (Pro 3 / PenTech 4.0 / X3 Pro)")
+}
+
 data class TabletConfig(
     val slotId: TabletSlotId = TabletSlotId.GLOBAL,
     val profileId: String = "ugee_s640",
@@ -152,6 +160,7 @@ data class TabletConfig(
     val dpiMode: DpiNormalizationMode = DpiNormalizationMode.AUTO,
     val manualDpiX: Int = 420,
     val manualDpiY: Int = 420,
+    val pressureLevelPreset: PressureLevelPreset = PressureLevelPreset.AUTO,
     val minPressureThreshold: Float = 0.01f,
     val maxPressureCap: Float = 1.0f,
     val pressureCurve: List<PressureControlPoint> = listOf(
@@ -183,6 +192,7 @@ class TabletReport {
     @JvmField var maxPressure: Int = 8191
     @JvmField var tiltXDeg: Float = 0f
     @JvmField var tiltYDeg: Float = 0f
+    @JvmField var penRotationDeg: Float = 0f
     @JvmField var isHovering: Boolean = false
     @JvmField var isTipDown: Boolean = false
     @JvmField var isEraser: Boolean = false
@@ -200,6 +210,7 @@ class TabletReport {
         rawPressure = 0
         tiltXDeg = 0f
         tiltYDeg = 0f
+        penRotationDeg = 0f
         isHovering = false
         isTipDown = false
         isEraser = false
@@ -221,6 +232,7 @@ data class DriverTelemetry(
     val activeProfileName: String = "Ugee S640 (Standby)",
     val brand: TabletBrand = TabletBrand.UGEE,
     val pollingRateHz: Int = 0,
+    val targetReportRateHz: Int = 300,
     val totalLatencyMs: Float = 0f,
     val parseLatencyUs: Float = 0f,
     val matrixLatencyUs: Float = 0f,
@@ -237,6 +249,8 @@ data class DriverTelemetry(
     val lastCurvedPressure: Float = 0f,
     val lastTiltX: Float = 0f,
     val lastTiltY: Float = 0f,
+    val lastPenRotationDeg: Float = 0f,
+    val isUniversalFallbackActive: Boolean = false,
     val isPenInRange: Boolean = false,
     val isTipDown: Boolean = false,
     val effectiveRotationDeg: Int = 0,

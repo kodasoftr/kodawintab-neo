@@ -3,6 +3,7 @@ package com.example.koda.engine
 object KodaEngineProtocol {
     const val SERVER_HOST = "127.0.0.1"
     const val SERVER_PORT = 47291
+    const val UNIX_SOCKET_NAME = "koda_engine"
 
     const val CMD_HANDSHAKE: Byte = 0x01
     const val CMD_INJECT_STYLUS_BATCH: Byte = 0x02
@@ -18,6 +19,11 @@ object KodaEngineProtocol {
     const val CMD_REGISTER_ROUTED_APPS: Byte = 0x0C
     const val CMD_MOVE_TASK_TO_DISPLAY: Byte = 0x0D
     const val CMD_SET_PEN_DISPLAY_ID: Byte = 0x0E
+    const val CMD_SET_OTG_POWER_ROLE: Byte = 0x0F
+    const val CMD_FORCE_DISPLAY_MODE: Byte = 0x10
+    const val CMD_SET_DESKTOP_MODE: Byte = 0x11
+    const val CMD_GRANT_USBFS_ACCESS: Byte = 0x12
+    const val CMD_DISPATCH_UINPUT: Byte = 0x13
     const val CMD_SHUTDOWN: Byte = 0x7F
 
     const val STATUS_OK: Byte = 0x00

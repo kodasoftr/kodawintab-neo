@@ -81,17 +81,17 @@ class TabletProfileRepository(private val context: Context) {
         return getAllProfiles().firstOrNull { it.id == id }
             ?: TabletProfileJson(
                 id = "generic_hid",
-                name = "Mesa HID Genérica",
-                brand = "Genérico",
+                name = "Koda Drive Mesa Universal",
+                brand = "Universal",
                 vendorId = 0,
                 productIds = emptyList(),
-                widthMm = 160f,
-                heightMm = 100f,
+                widthMm = 200f,
+                heightMm = 125f,
                 maxX = 32767,
                 maxY = 32767,
-                maxPressure = 8191,
+                maxPressure = 16383,
                 lpi = 5080,
-                pollingRateHz = 200,
+                pollingRateHz = 320,
                 interfaceNumber = 0,
                 endpointAddress = 129,
                 parserType = ParserType.GENERIC_HID.name
@@ -168,6 +168,7 @@ class TabletProfileRepository(private val context: Context) {
             prefs[stringPreferencesKey("${prefix}_dpiMode")] = config.dpiMode.name
             prefs[intPreferencesKey("${prefix}_dpiX")] = config.manualDpiX
             prefs[intPreferencesKey("${prefix}_dpiY")] = config.manualDpiY
+            prefs[stringPreferencesKey("${prefix}_pPreset")] = config.pressureLevelPreset.name
             prefs[floatPreferencesKey("${prefix}_minP")] = config.minPressureThreshold
             prefs[floatPreferencesKey("${prefix}_maxP")] = config.maxPressureCap
             prefs[booleanPreferencesKey("${prefix}_fJitter")] = config.filters.antiJitterEnabled
@@ -257,6 +258,11 @@ class TabletProfileRepository(private val context: Context) {
             }.getOrDefault(DpiNormalizationMode.AUTO),
             manualDpiX = (prefs[intPreferencesKey("${prefix}_dpiX")] ?: 420).coerceIn(72, 1200),
             manualDpiY = (prefs[intPreferencesKey("${prefix}_dpiY")] ?: 420).coerceIn(72, 1200),
+            pressureLevelPreset = runCatching {
+                PressureLevelPreset.valueOf(
+                    prefs[stringPreferencesKey("${prefix}_pPreset")] ?: PressureLevelPreset.AUTO.name
+                )
+            }.getOrDefault(PressureLevelPreset.AUTO),
             minPressureThreshold = prefs[floatPreferencesKey("${prefix}_minP")] ?: 0.01f,
             maxPressureCap = prefs[floatPreferencesKey("${prefix}_maxP")] ?: 1f,
             pressureCurve = parsedCurve,

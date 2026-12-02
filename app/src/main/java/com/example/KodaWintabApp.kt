@@ -23,8 +23,10 @@ import com.example.driver.TabletSlotId
 import com.example.hub.CursorOverlayManager
 import com.example.hub.HubManager
 import com.example.koda.engine.KodaEngineClient
+import com.example.koda.engine.WirelessAdbController
 import com.example.pendisplay.PenDisplayEngineManager
 import com.example.service.KodaHubForegroundService
+import com.example.usb.OtgPowerController
 import com.example.usb.UsbTabletCoordinator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -72,6 +74,10 @@ class KodaWintabApp : Application() {
     lateinit var hubManager: HubManager
         private set
     lateinit var penDisplayManager: PenDisplayEngineManager
+        private set
+    lateinit var otgPowerController: OtgPowerController
+        private set
+    lateinit var wirelessAdbController: WirelessAdbController
         private set
 
     private var globalPointerJob: Job? = null
@@ -163,6 +169,8 @@ class KodaWintabApp : Application() {
                 syncDisplayStateEverywhere(displayManager.getDisplayOrDefault(0))
             }
         }
+        otgPowerController = OtgPowerController(this, engineClient)
+        wirelessAdbController = WirelessAdbController(this)
         val inAppStylusDispatcher: (Long, Int, Float, Float, Float, Float, Float, Boolean, Int) -> Unit =
             { eventTimeMs, action, x, y, pressure, tiltXDeg, tiltYDeg, isEraser, buttonState ->
                 dispatchInAppStylusMotionEvent(
@@ -355,6 +363,11 @@ class KodaWintabApp : Application() {
                 displayYdpi = targetDisp2.ydpi
             )
         }
+        penDisplayManager.syncSecondMonitorMetrics(
+            hz = disp.refreshRateHz,
+            fps = disp.fps,
+            frameTimeMs = disp.frameTimeMs
+        )
         onDisplayMetricsChanged?.invoke(disp)
     }
 

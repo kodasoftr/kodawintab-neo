@@ -87,6 +87,56 @@ class UsbTabletCoordinator(
     @Volatile var mouseDisplayWidthPx: Float = 1080f
     @Volatile var mouseDisplayHeightPx: Float = 2400f
     @Volatile var mouseSensitivity: Float = 1.0f
+    @Volatile var mouseDpi: Int = 800
+
+    private val _unrestrictedMultiDeviceMode = MutableStateFlow(true)
+    val unrestrictedMultiDeviceMode: StateFlow<Boolean> = _unrestrictedMultiDeviceMode.asStateFlow()
+
+    private val _mousePollingRateHz = MutableStateFlow(0)
+    val mousePollingRateHz: StateFlow<Int> = _mousePollingRateHz.asStateFlow()
+
+    private val _keyboardCaptureEnabled = MutableStateFlow(false)
+    val keyboardCaptureEnabled: StateFlow<Boolean> = _keyboardCaptureEnabled.asStateFlow()
+
+    private val _lastKeyboardShortcut = MutableStateFlow("Pass-through livre")
+    val lastKeyboardShortcut: StateFlow<String> = _lastKeyboardShortcut.asStateFlow()
+
+    private val keyboardMacros = ConcurrentHashMap<Int, String>(
+        mapOf(
+            0x1D to "Ctrl + Z (Desfazer)", // HID usage 'Z'
+            0x05 to "B (Pincel)",          // HID usage 'B'
+            0x08 to "E (Borracha)",        // HID usage 'E'
+            0x2C to "Espaço (Pan)"         // HID usage Space
+        )
+    )
+
+    fun setUnrestrictedMultiDeviceMode(enabled: Boolean) {
+        _unrestrictedMultiDeviceMode.value = enabled
+        _lastUsbEventLog.value = if (enabled) {
+            "Modo Multi-Dispositivo Irrestrito ATIVO: Mesa + Mouse + Teclado simultâneos no Hub OTG"
+        } else {
+            "Modo Multi-Dispositivo padrão ativado"
+        }
+        refreshConnectedDevices(allowAutoClaim = true)
+    }
+
+    fun setMouseDpiConfig(dpi: Int, sensitivity: Float) {
+        mouseDpi = dpi.coerceIn(200, 6400)
+        mouseSensitivity = sensitivity.coerceIn(0.2f, 4.0f)
+    }
+
+    fun setKeyboardCaptureEnabled(enabled: Boolean) {
+        _keyboardCaptureEnabled.value = enabled
+        if (!enabled) {
+            activeConnections.entries
+                .filter { it.value.kind == UsbPeripheralKind.KEYBOARD }
+                .map { it.key }
+                .forEach { stopDeviceSession(it) }
+            _lastKeyboardShortcut.value = "Pass-through nativo"
+        } else {
+            refreshConnectedDevices(allowAutoClaim = true)
+        }
+    }
 
     private var mouseCursorX = 540f
     private var mouseCursorY = 960f
@@ -274,8 +324,10 @@ class UsbTabletCoordinator(
             for (dev in mgr.deviceList.values) {
                 val kind = classifyDevice(dev) ?: continue
                 val key = buildDeviceKey(dev)
+                val multiEnabled = _unrestrictedMultiDeviceMode.value
                 val shouldAutoClaim = kind == UsbPeripheralKind.TABLET ||
-                    (kind == UsbPeripheralKind.MOUSE && canControlMouse)
+                    (kind == UsbPeripheralKind.MOUSE && (canControlMouse || multiEnabled)) ||
+                    (kind == UsbPeripheralKind.KEYBOARD && multiEnabled && _keyboardCaptureEnabled.value)
                 if (allowAutoClaim && shouldAutoClaim && !activeConnections.containsKey(key)) {
                     if (mgr.hasPermission(dev)) {
                         val targetSlot = resolveTargetTabletSlot(key, TabletSlotId.MESA_1)
@@ -286,6 +338,7 @@ class UsbTabletCoordinator(
                 }
                 val matched = if (kind == UsbPeripheralKind.TABLET) {
                     profileRepo.findByVidPid(dev.vendorId, dev.productId, dev.productName.orEmpty())
+                        ?: profileRepo.getProfileById("generic_hid")
                 } else null
                 val nameLower = "${dev.productName.orEmpty()} ${dev.manufacturerName.orEmpty()}".lowercase()
                 val isPenDisp = (matched?.isPenDisplay == true) ||
@@ -455,8 +508,8 @@ class UsbTabletCoordinator(
         val mgr = usbManager ?: return
         if (!mgr.hasPermission(device)) return
         val kind = classifyDevice(device) ?: return
-        if (kind == UsbPeripheralKind.KEYBOARD) {
-            // Nunca reivindicar teclado físico para manter atalhos e pass-through do sistema livres
+        if (kind == UsbPeripheralKind.KEYBOARD && !(_unrestrictedMultiDeviceMode.value && _keyboardCaptureEnabled.value)) {
+            // Teclado físico permanece livre no sistema exceto quando captura de macros multi-dispositivo está ativa
             return
         }
         val key = buildDeviceKey(device)
@@ -526,6 +579,16 @@ class UsbTabletCoordinator(
 
         if (kind == UsbPeripheralKind.MOUSE) {
             startMouseReaderSession(
+                device = device,
+                key = key,
+                connection = connection,
+                targetIntf = targetIntf,
+                extraInterfaces = extraClaimed,
+                endpoints = readableEndpoints,
+                refreshListAfter = refreshListAfter
+            )
+        } else if (kind == UsbPeripheralKind.KEYBOARD) {
+            startKeyboardReaderSession(
                 device = device,
                 key = key,
                 connection = connection,
@@ -668,7 +731,8 @@ class UsbTabletCoordinator(
                         fastErrors = 0
                         totalPacketsReceived.incrementAndGet()
                         synchronized(mouseLock) {
-                            if (mouseParser.parse(buffer, bytesRead, mouseSensitivity)) {
+                            if (mouseParser.parse(buffer, bytesRead, mouseSensitivity, mouseDpi, t0)) {
+                                _mousePollingRateHz.value = mouseParser.pollingRateHz
                                 val channel = resolveCursorChannel?.invoke(key) ?: 1
                                 val curX: Float
                                 val curY: Float
@@ -760,7 +824,73 @@ class UsbTabletCoordinator(
             running = running,
             threads = threads
         )
-        _lastUsbEventLog.value = "Mouse USB capturado (${endpoints.size} ep, cursor do sistema removido): ${device.productName ?: "HID Mouse"}"
+        _lastUsbEventLog.value = "Mouse USB capturado (${endpoints.size} ep · ${mouseDpi} DPI): ${device.productName ?: "HID Mouse"}"
+        if (refreshListAfter) refreshConnectedDevices(allowAutoClaim = false)
+    }
+
+    private fun startKeyboardReaderSession(
+        device: UsbDevice,
+        key: String,
+        connection: UsbDeviceConnection,
+        targetIntf: UsbInterface,
+        extraInterfaces: List<UsbInterface>,
+        endpoints: List<UsbEndpoint>,
+        refreshListAfter: Boolean
+    ) {
+        val running = AtomicBoolean(true)
+        val threads = endpoints.mapIndexed { idx, endpoint ->
+            val packetSize = endpoint.maxPacketSize.coerceIn(8, 32)
+            Thread({
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+                val buf = ByteArray(packetSize)
+                var prevUsage = 0
+                while (running.get()) {
+                    val n = connection.bulkTransfer(endpoint, buf, packetSize, 50)
+                    if (n >= 4) {
+                        totalPacketsReceived.incrementAndGet()
+                        val mod = buf[0].toInt() and 0xFF
+                        val usage = buf[2].toInt() and 0xFF
+                        if (usage != 0 && usage != prevUsage) {
+                            val macroLabel = keyboardMacros[usage]
+                            val actLabel = macroLabel ?: "Tecla HID 0x${usage.toString(16).uppercase()}"
+                            _lastKeyboardShortcut.value = actLabel
+                            if (macroLabel != null && engineClient?.state?.value?.isActive == true) {
+                                com.example.driver.KeyBindingCatalog.dispatchBindingPress(
+                                    engineClient, 103, macroLabel, true
+                                )
+                                com.example.driver.KeyBindingCatalog.dispatchBindingPress(
+                                    engineClient, 103, macroLabel, false
+                                )
+                            } else if (mod == 0 && engineClient?.state?.value?.isActive == true) {
+                                val kc = when (usage) {
+                                    in 0x04..0x1D -> android.view.KeyEvent.KEYCODE_A + (usage - 0x04)
+                                    0x2C -> android.view.KeyEvent.KEYCODE_SPACE
+                                    else -> android.view.KeyEvent.KEYCODE_UNKNOWN
+                                }
+                                if (kc != android.view.KeyEvent.KEYCODE_UNKNOWN) {
+                                    engineClient.sendKeyEvent(103, android.view.KeyEvent.ACTION_DOWN, kc, 0)
+                                    engineClient.sendKeyEvent(103, android.view.KeyEvent.ACTION_UP, kc, 0)
+                                }
+                            }
+                        }
+                        prevUsage = usage
+                    }
+                }
+            }, "KodaKbdReader-${device.productId}-$idx").apply {
+                priority = Thread.MAX_PRIORITY
+                start()
+            }
+        }
+        activeConnections[key] = ActiveReaderSession(
+            kind = UsbPeripheralKind.KEYBOARD,
+            slot = TabletSlotId.MESA_1,
+            connection = connection,
+            usbInterface = targetIntf,
+            extraInterfaces = extraInterfaces,
+            running = running,
+            threads = threads
+        )
+        _lastUsbEventLog.value = "Teclado HID multi-dispositivo ativo: ${device.productName ?: "Teclado"}"
         if (refreshListAfter) refreshConnectedDevices(allowAutoClaim = false)
     }
 
@@ -868,7 +998,8 @@ class UsbTabletCoordinator(
             coreReady || permOtg -> "Modo Engine Própria OTG (${endpoints.size} ep)"
             else -> "OTG force=true"
         }
-        _lastUsbEventLog.value = "Driver ativo: ${effectiveProfile.name} ($modeTag)"
+        val fallbackTag = if (matchedProfile == null) " [Koda Drive Mesa Universal · descritor HID]" else ""
+        _lastUsbEventLog.value = "Driver ativo: ${effectiveProfile.name}$fallbackTag ($modeTag)"
         if (refreshListAfter) refreshConnectedDevices(allowAutoClaim = false)
     }
 

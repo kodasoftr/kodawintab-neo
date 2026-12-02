@@ -1,0 +1,15 @@
+[package]
+name = "koda-ui"
+version = "2.0.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+koda-core = { path = "../koda-core" }
+egui = "0.29"
+egui_glow = "0.29"
+glow = "0.14"
+jni = "0.21"
+log = "0.4"

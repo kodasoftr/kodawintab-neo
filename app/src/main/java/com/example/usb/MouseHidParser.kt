@@ -2,18 +2,30 @@ package com.example.usb
 
 /**
  * Decodes standard USB HID Boot & Generic Mouse packets (3..8 bytes) with zero heap allocation
- * and accumulates sub-pixel cursor coordinates inside display bounds.
+ * and accumulates sub-pixel cursor coordinates scaled by custom Mouse DPI + live polling rate (Hz).
  */
 class MouseHidParser {
 
     @JvmField var buttonLeft: Boolean = false
     @JvmField var buttonRight: Boolean = false
     @JvmField var buttonMiddle: Boolean = false
+    @JvmField var buttonBack: Boolean = false
+    @JvmField var buttonForward: Boolean = false
     @JvmField var deltaX: Float = 0f
     @JvmField var deltaY: Float = 0f
     @JvmField var wheelDelta: Float = 0f
+    @JvmField var pollingRateHz: Int = 0
 
-    fun parse(packet: ByteArray, length: Int, sensitivity: Float = 1.0f): Boolean {
+    private var lastPacketNs: Long = 0L
+    private var smoothedDtNs: Float = 0f
+
+    fun parse(
+        packet: ByteArray,
+        length: Int,
+        sensitivity: Float = 1.0f,
+        mouseDpi: Int = 800,
+        nowNs: Long = System.nanoTime()
+    ): Boolean {
         if (length < 3) return false
 
         // Some wireless receivers or gaming mice prepend a 1-byte Report ID (0x01..0x04) before buttons/X/Y
@@ -31,6 +43,8 @@ class MouseHidParser {
         buttonLeft = (btnByte and 0x01) != 0
         buttonRight = (btnByte and 0x02) != 0
         buttonMiddle = (btnByte and 0x04) != 0
+        buttonBack = (btnByte and 0x08) != 0
+        buttonForward = (btnByte and 0x10) != 0
 
         // Standard 8-bit signed relative deltas (USB Boot Mouse) or 16-bit LE if packet >= 6
         val dx: Int
@@ -62,9 +76,22 @@ class MouseHidParser {
             wheelIdx = offset + 3
         }
 
-        deltaX = dx * sensitivity
-        deltaY = dy * sensitivity
+        val dpiMultiplier = (mouseDpi.coerceIn(200, 6400) / 800f)
+        val totalScale = sensitivity * dpiMultiplier
+        deltaX = dx * totalScale
+        deltaY = dy * totalScale
         wheelDelta = if (wheelIdx < length) packet[wheelIdx].toInt().toFloat() else 0f
+
+        if (lastPacketNs > 0L && nowNs > lastPacketNs) {
+            val dt = (nowNs - lastPacketNs).toFloat()
+            if (dt in 200_000f..500_000_000f) {
+                smoothedDtNs = if (smoothedDtNs == 0f) dt else smoothedDtNs * 0.85f + dt * 0.15f
+                if (smoothedDtNs > 0f) {
+                    pollingRateHz = (1_000_000_000f / smoothedDtNs).toInt().coerceIn(1, 8000)
+                }
+            }
+        }
+        lastPacketNs = nowNs
         return true
     }
 }

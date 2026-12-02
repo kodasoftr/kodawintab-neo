@@ -1,6 +1,8 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -14,6 +16,7 @@ import com.example.display.TargetDisplayInfo
 import com.example.driver.DriverTelemetry
 import com.example.driver.HidHexFrame
 import com.example.driver.PressureControlPoint
+import com.example.driver.PressureLevelPreset
 import com.example.driver.TabletConfig
 import com.example.driver.TabletProfileJson
 import com.example.driver.TabletSlotId
@@ -24,13 +27,18 @@ import com.example.hub.CursorRenderMode
 import com.example.hub.HubSlotAssignment
 import com.example.hub.HubSlotId
 import com.example.hub.InstalledAppEntry
+import com.example.koda.engine.AdbTransportMode
+import com.example.koda.engine.DualEngineMode
 import com.example.koda.engine.KodaEngineState
+import com.example.koda.engine.WirelessAdbState
 import com.example.pendisplay.KodaStreamTelemetry
 import com.example.pendisplay.PenDisplayPreset
 import com.example.pendisplay.PenDisplayState
 import com.example.pendisplay.PenDisplayTaskEntry
 import com.example.service.KodaHubForegroundService
 import com.example.usb.ConnectedUsbDeviceInfo
+import com.example.usb.OtgPowerRole
+import com.example.usb.OtgPowerStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -52,12 +60,17 @@ class KodaViewModel(application: Application) : AndroidViewModel(application) {
     private val hubManager = app.hubManager
     private val cursorOverlayManager = app.cursorOverlayManager
     private val penDisplayManager = app.penDisplayManager
+    private val otgPowerController = app.otgPowerController
+    private val wirelessAdbController = app.wirelessAdbController
 
     val engineState: StateFlow<KodaEngineState> = engineClient.state
+    val wirelessAdbState: StateFlow<WirelessAdbState> = wirelessAdbController.state
     val usbDevices: StateFlow<List<ConnectedUsbDeviceInfo>> = usbCoordinator.devices
     val usbEventLog: StateFlow<String> = usbCoordinator.lastUsbEventLog
     val displays: StateFlow<List<TargetDisplayInfo>> = displayManager.displays
     val displayRotationDeg: StateFlow<Int> = displayManager.currentRotationDeg
+    val liveUiFps: StateFlow<Float> = displayManager.liveUiFps
+    val liveFrameTimeMs: StateFlow<Float> = displayManager.liveFrameTimeMs
     val hubSlots: StateFlow<List<HubSlotAssignment>> = hubManager.slots
     val installedApps: StateFlow<List<InstalledAppEntry>> = hubManager.installedApps
     val coopEvent: StateFlow<CoopBannerEvent?> = hubManager.coopEvent
@@ -67,6 +80,17 @@ class KodaViewModel(application: Application) : AndroidViewModel(application) {
     val streamTelemetry: StateFlow<KodaStreamTelemetry> = penDisplayManager.streamEngine.telemetry
     val boundPenDisplayPackages: StateFlow<Set<String>> = penDisplayManager.appRouter.boundPackages
     val activePenDisplayTasks: StateFlow<List<PenDisplayTaskEntry>> = penDisplayManager.appRouter.activeTasks
+    val otgPowerStatus: StateFlow<OtgPowerStatus> = otgPowerController.status
+    val unrestrictedMultiDevice: StateFlow<Boolean> = usbCoordinator.unrestrictedMultiDeviceMode
+    val mousePollingRateHz: StateFlow<Int> = usbCoordinator.mousePollingRateHz
+    val lastKeyboardShortcut: StateFlow<String> = usbCoordinator.lastKeyboardShortcut
+
+    private val _mouseDpi = MutableStateFlow(1200)
+    val mouseDpi: StateFlow<Int> = _mouseDpi.asStateFlow()
+    private val _mouseSensitivity = MutableStateFlow(1.0f)
+    val mouseSensitivity: StateFlow<Float> = _mouseSensitivity.asStateFlow()
+    private val _keyboardCaptureEnabled = MutableStateFlow(false)
+    val keyboardCaptureEnabled: StateFlow<Boolean> = _keyboardCaptureEnabled.asStateFlow()
 
     private val _selectedSlot = MutableStateFlow(TabletSlotId.GLOBAL)
     val selectedSlot: StateFlow<TabletSlotId> = _selectedSlot.asStateFlow()
@@ -102,9 +126,7 @@ class KodaViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             app.startupError.collect { err ->
-                if (err != null) {
-                    _errorPopup.value = err
-                }
+                if (err != null) _errorPopup.value = err
             }
         }
         viewModelScope.launch {
@@ -128,6 +150,7 @@ class KodaViewModel(application: Application) : AndroidViewModel(application) {
             }
             cursorOverlayManager.refreshOverlayPermission()
             refreshBatteryOptimizationState()
+            otgPowerController.refreshTelemetry()
         }
     }
 
@@ -141,14 +164,77 @@ class KodaViewModel(application: Application) : AndroidViewModel(application) {
         usbCoordinator.onNewUsbIntent(intent)
     }
 
-    fun updateCursorFromMotionEvent(x: Float, y: Float, isStylus: Boolean, visible: Boolean = true) {
-        cursorOverlayManager.updateCursorPosition(
-            x = x,
-            y = y,
-            visible = visible,
-            fromTablet = isStylus,
-            channel = 1
-        )
+    fun updateLiveUiMetrics(fps: Float, frameTimeMs: Float) {
+        displayManager.updateLiveUiMetrics(fps, frameTimeMs)
+        val disp = displayManager.getDisplayOrDefault(penDisplayManager.state.value.virtualDisplayId.coerceAtLeast(0))
+        penDisplayManager.syncSecondMonitorMetrics(disp.refreshRateHz, fps, frameTimeMs)
+    }
+
+    fun copyToClipboard(label: String, text: String) {
+        val cm = app.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        cm.setPrimaryClip(ClipData.newPlainText(label, text))
+        _statusToast.value = "$label copiado para a área de transferência!"
+    }
+
+    fun setDualEngineMode(mode: DualEngineMode) {
+        engineClient.setDualMode(mode)
+        if (mode == DualEngineMode.PRIVILEGED_ADB && !engineState.value.isActive) {
+            verifyEngineConnection(showErrorPopupOnFail = false)
+        }
+    }
+
+    fun startWirelessAdbDiscovery() = wirelessAdbController.startDiscovery()
+    fun stopWirelessAdbDiscovery() = wirelessAdbController.stopDiscovery()
+    fun updateWirelessPairingFields(pairingPort: String, pairingCode: String, connectPort: String) {
+        wirelessAdbController.updatePairingFields(pairingPort, pairingCode, connectPort)
+    }
+
+    fun buildWirelessAdbCommand(): String =
+        wirelessAdbController.buildWirelessShellCommand(engineState.value.apkPath, app.packageName)
+
+    fun setUnrestrictedMultiDevice(enabled: Boolean) {
+        usbCoordinator.setUnrestrictedMultiDeviceMode(enabled)
+        _statusToast.value = if (enabled) {
+            "Modo Multi-Dispositivo USB Irrestrito ativado (Pen Display + Mouse + Teclado)"
+        } else {
+            "Modo Multi-Dispositivo restrito"
+        }
+    }
+
+    fun setMouseConfig(dpi: Int, sensitivity: Float) {
+        val safeDpi = dpi.coerceIn(200, 6400)
+        val safeSens = sensitivity.coerceIn(0.2f, 4.0f)
+        _mouseDpi.value = safeDpi
+        _mouseSensitivity.value = safeSens
+        usbCoordinator.setMouseDpiConfig(safeDpi, safeSens)
+    }
+
+    fun setKeyboardCaptureEnabled(enabled: Boolean) {
+        _keyboardCaptureEnabled.value = enabled
+        usbCoordinator.setKeyboardCaptureEnabled(enabled)
+        _statusToast.value = if (enabled) "Captura direta de macros HID ativada" else "Teclado em pass-through do sistema"
+    }
+
+    fun applyOtgPowerRole(role: OtgPowerRole) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = otgPowerController.applyPowerRole(role)
+            _statusToast.value = if (ok) {
+                "USB PD Role aplicado: ${role.label}"
+            } else {
+                "Role '${role.label}' configurado no monitor (sysfs completo requer Daemon ADB)"
+            }
+        }
+    }
+
+    fun refreshOtgTelemetry() {
+        otgPowerController.refreshTelemetry()
+    }
+
+    fun grantUsbfsAccess() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = engineClient.grantUsbfsAccess()
+            _statusToast.value = if (ok) "Acesso direto /dev/bus/usb liberado!" else "Ative o Daemon Shell ADB para chmod em /dev/bus/usb"
+        }
     }
 
     fun verifyEngineConnection(showErrorPopupOnFail: Boolean = true) {
@@ -157,11 +243,12 @@ class KodaViewModel(application: Application) : AndroidViewModel(application) {
             if (res.isActive) {
                 startHubServiceSafely()
                 _errorPopup.value = null
+                _statusToast.value = "Daemon Shell conectado (${res.ipcTransportLabel})"
             } else if (showErrorPopupOnFail) {
                 _errorPopup.value = AppErrorReport(
                     errorName = res.lastErrorName ?: "KodaPrivilegeNotActiveException",
                     reason = res.lastErrorReason
-                        ?: "O aplicativo não conseguiu ativar os privilégios ADB. Conecte o aparelho no PC e execute o comando ADB.",
+                        ?: "Daemon Shell inativo. Use Engine Própria (1 toque) ou ative via Wireless ADB / PC.",
                     detail = "Pacote: ${app.packageName}\nStatus: ${res.lastCheckMessage}"
                 )
             }
@@ -171,9 +258,7 @@ class KodaViewModel(application: Application) : AndroidViewModel(application) {
     fun silentPollEngineConnection() {
         viewModelScope.launch {
             val res = engineClient.verifyConnection()
-            if (res.isActive) {
-                startHubServiceSafely()
-            }
+            if (res.isActive) startHubServiceSafely()
         }
     }
 
@@ -193,26 +278,10 @@ class KodaViewModel(application: Application) : AndroidViewModel(application) {
             }
     }
 
-    fun setAdbTransportMode(mode: com.example.koda.engine.AdbTransportMode) {
-        engineClient.setTransportMode(mode)
-    }
-
-    fun setWifiPort(port: String) {
-        engineClient.setWifiPort(port)
-    }
-
-    fun setKeepTerminalOpenMode(enabled: Boolean) {
-        engineClient.setKeepTerminalOpenMode(enabled)
-    }
-
-    fun refreshLocalNetworkIp() {
-        engineClient.refreshLocalNetworkIp()
-    }
-
-    fun enterDiagnosticMode() {
-        engineClient.enterDiagnosticMode()
-        startHubServiceSafely()
-    }
+    fun setAdbTransportMode(mode: AdbTransportMode) = engineClient.setTransportMode(mode)
+    fun setWifiPort(port: String) = engineClient.setWifiPort(port)
+    fun setKeepTerminalOpenMode(enabled: Boolean) = engineClient.setKeepTerminalOpenMode(enabled)
+    fun refreshLocalNetworkIp() = engineClient.refreshLocalNetworkIp()
 
     fun activateSingleEngine() {
         engineClient.activateSingleEngine()
@@ -243,7 +312,7 @@ class KodaViewModel(application: Application) : AndroidViewModel(application) {
         runCatching {
             val intent = android.content.Intent(
                 android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                android.net.Uri.parse("package:${app.packageName}")
+                Uri.parse("package:${app.packageName}")
             ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
             app.startActivity(intent)
         }.onFailure {
@@ -267,7 +336,7 @@ class KodaViewModel(application: Application) : AndroidViewModel(application) {
         runCatching {
             val intent = android.content.Intent(
                 android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                android.net.Uri.parse("package:${app.packageName}")
+                Uri.parse("package:${app.packageName}")
             ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
             app.startActivity(intent)
         }
@@ -275,11 +344,7 @@ class KodaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun togglePenDisplayConnected(enabled: Boolean) {
         penDisplayManager.setPenDisplayConnectedManual(enabled)
-        _statusToast.value = if (enabled) {
-            "Mesa com Tela ativada · Display Virtual Kodasoftr iniciado"
-        } else {
-            "Mesa com Tela encerrada"
-        }
+        _statusToast.value = if (enabled) "Mesa com Tela ativada · Display Virtual Kodasoftr iniciado" else "Mesa com Tela encerrada"
     }
 
     fun selectPenDisplayPreset(preset: PenDisplayPreset) {
@@ -287,13 +352,21 @@ class KodaViewModel(application: Application) : AndroidViewModel(application) {
         _statusToast.value = "Resolução da Pen Display: ${preset.widthPx}×${preset.heightPx} · ${preset.dpi} DPI"
     }
 
+    fun forcePenDisplayMode(preset: PenDisplayPreset, hz: Float, desktopMode: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val dispId = penDisplayManager.state.value.virtualDisplayId.takeIf { it > 0 } ?: 0
+            val ok = penDisplayManager.forceExternalDisplaySettings(dispId, preset, hz, desktopMode)
+            _statusToast.value = if (ok) {
+                "Modo ADB aplicado: ${preset.widthPx}×${preset.heightPx} @ ${hz.toInt()}Hz · Desktop=${if (desktopMode) "ON" else "OFF"}"
+            } else {
+                "Configuração salva · forçar wm size/Desktop Mode requer Daemon ADB"
+            }
+        }
+    }
+
     fun startPenDisplayVirtualDesktop() {
         val ok = penDisplayManager.startPenDisplaySession()
-        _statusToast.value = if (ok) {
-            "Área de trabalho Kodasoftr projetada no Display Virtual!"
-        } else {
-            "Não foi possível iniciar o Display Virtual"
-        }
+        _statusToast.value = if (ok) "Área de trabalho Kodasoftr projetada!" else "Não foi possível iniciar Display Virtual"
     }
 
     fun stopPenDisplayVirtualDesktop() {
@@ -301,27 +374,14 @@ class KodaViewModel(application: Application) : AndroidViewModel(application) {
         _statusToast.value = "Display Virtual Kodasoftr parado"
     }
 
-    fun toggleBoundPenDisplayApp(packageName: String) {
-        penDisplayManager.toggleBoundApp(packageName)
+    fun toggleBoundPenDisplayApp(packageName: String) = penDisplayManager.toggleBoundApp(packageName)
+
+    fun launchAppOnPenDisplay(entry: InstalledAppEntry) {
+        val ok = penDisplayManager.launchAppOnPenDisplay(entry)
+        _statusToast.value = if (ok) "${entry.label} redirecionado para Pen Display!" else "Falha ao abrir ${entry.label}"
     }
 
-    fun launchAppOnPenDisplay(app: InstalledAppEntry) {
-        val ok = penDisplayManager.launchAppOnPenDisplay(app)
-        _statusToast.value = if (ok) {
-            "${app.label} redirecionado para a Pen Display (#${penDisplayManager.state.value.virtualDisplayId})"
-        } else {
-            "Não foi possível abrir ${app.label} na Pen Display"
-        }
-    }
-
-    fun removePenDisplayTask(packageName: String) {
-        penDisplayManager.appRouter.removeTaskEntry(packageName)
-    }
-
-    fun sendPenDisplayTestStylus(normX: Float, normY: Float, pressure: Float, isTipDown: Boolean) {
-        penDisplayManager.dispatchStylusInputToPenDisplay(normX, normY, pressure, isTipDown)
-        feedSimulatedUgeePacket(normX, normY, pressure, isTipDown)
-    }
+    fun removePenDisplayTask(packageName: String) = penDisplayManager.appRouter.removeTaskEntry(packageName)
 
     fun selectTabletSlot(slotId: TabletSlotId) {
         _selectedSlot.value = slotId
@@ -346,13 +406,16 @@ class KodaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun selectProfile(profileId: String) {
-        updateTabletConfig { it.copy(profileId = profileId) }
+    fun selectProfile(profileId: String) = updateTabletConfig { it.copy(profileId = profileId) }
+
+    fun setPressureLevelPreset(preset: PressureLevelPreset) {
+        updateTabletConfig { it.copy(pressureLevelPreset = preset) }
+        _statusToast.value = "Níveis de pressão: ${preset.label}"
     }
 
     fun applyPressureCurvePreset(points: List<PressureControlPoint>, label: String) {
         updateTabletConfig { it.copy(pressureCurve = points) }
-        _statusToast.value = "Preset de pressão aplicado: $label"
+        _statusToast.value = "Curva aplicada: $label"
     }
 
     fun updatePressurePoint(index: Int, inputNorm: Float, outputNorm: Float) {
@@ -389,18 +452,12 @@ class KodaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun feedSimulatedUgeePacket(
-        normX: Float,
-        normY: Float,
-        normPressure: Float,
-        isTipDown: Boolean,
-        tiltX: Int = 6,
-        tiltY: Int = -4
-    ) {
+    fun feedSimulatedUgeePacket(normX: Float, normY: Float, normPressure: Float, isTipDown: Boolean, tiltX: Int = 6, tiltY: Int = -4) {
         val profile = profileRepo.getProfileById(_tabletConfig.value.profileId)
         val rawX = (normX.coerceIn(0f, 1f) * profile.maxX).toInt()
         val rawY = (normY.coerceIn(0f, 1f) * profile.maxY).toInt()
-        val rawP = if (isTipDown) (normPressure.coerceIn(0f, 1f) * profile.maxPressure).toInt() else 0
+        val maxP = _tabletConfig.value.pressureLevelPreset.takeIf { it != PressureLevelPreset.AUTO }?.maxRaw ?: profile.maxPressure
+        val rawP = if (isTipDown) (normPressure.coerceIn(0f, 1f) * maxP).toInt() else 0
         val status = if (isTipDown) 0xA1 else 0xA0
 
         val pkt = ByteArray(10)
@@ -427,168 +484,46 @@ class KodaViewModel(application: Application) : AndroidViewModel(application) {
         val right = (maxX.toFloat() / profile.maxX).coerceIn(left + 0.1f, 1f)
         val bottom = (maxY.toFloat() / profile.maxY).coerceIn(top + 0.1f, 1f)
         updateTabletConfig {
-            it.copy(
-                activeArea = it.activeArea.copy(
-                    leftNorm = left,
-                    topNorm = top,
-                    widthNorm = (right - left).coerceIn(0.1f, 1f),
-                    heightNorm = (bottom - top).coerceIn(0.1f, 1f)
-                )
-            )
+            it.copy(activeArea = it.activeArea.copy(leftNorm = left, topNorm = top, widthNorm = (right - left).coerceIn(0.1f, 1f), heightNorm = (bottom - top).coerceIn(0.1f, 1f)))
         }
-        _statusToast.value = "Calibração com sucesso! Área ativa atualizada."
+        _statusToast.value = "Calibração 5 pontos salva com precisão!"
     }
 
-    fun resetCalibrationToFactory() {
-        updateTabletConfig {
-            it.copy(
-                activeArea = com.example.driver.ActiveAreaRect(0f, 0f, 1f, 1f),
-                screenArea = com.example.driver.ActiveAreaRect(0f, 0f, 1f, 1f),
-                manualRotationDeg = 0,
-                invertX = false,
-                invertY = false,
-                autoRotation = true,
-                rotateTabletAxesWithScreen = false,
-                lockAspectRatio = true,
-                dpiMode = com.example.driver.DpiNormalizationMode.AUTO
-            )
-        }
-        _statusToast.value = "Calibração restaurada para o padrão de fábrica da mesa."
+    fun resetTabletTab() = updateTabletConfig {
+        it.copy(activeArea = com.example.driver.ActiveAreaRect(), screenArea = com.example.driver.ActiveAreaRect(), autoRotation = true, rotateTabletAxesWithScreen = false, manualRotationDeg = 0, invertX = false, invertY = false, lockAspectRatio = true)
     }
 
-    fun resetTabletTab() {
-        updateTabletConfig {
-            it.copy(
-                activeArea = com.example.driver.ActiveAreaRect(0f, 0f, 1f, 1f),
-                screenArea = com.example.driver.ActiveAreaRect(0f, 0f, 1f, 1f),
-                autoRotation = true,
-                rotateTabletAxesWithScreen = false,
-                manualRotationDeg = 0,
-                invertX = false,
-                invertY = false,
-                lockAspectRatio = true
-            )
-        }
-        _statusToast.value = "Aba Tablet resetada para o padrão de fábrica!"
-    }
-
-    fun resetPenTab() {
-        updateTabletConfig {
-            it.copy(
-                pressureCurve = listOf(
-                    PressureControlPoint(0f, 0f),
-                    PressureControlPoint(0.25f, 0.25f),
-                    PressureControlPoint(0.50f, 0.50f),
-                    PressureControlPoint(0.75f, 0.75f),
-                    PressureControlPoint(1.0f, 1.0f)
-                ),
-                minPressureThreshold = 0.01f,
-                maxPressureCap = 1.0f
-            )
-        }
-        _statusToast.value = "Aba Pen (pressão) resetada para o padrão linear 1:1!"
-    }
-
-    fun resetBindingsTab() {
-        updateTabletConfig {
-            it.copy(bindings = com.example.driver.PenBindings())
-        }
-        _statusToast.value = "Aba Bindings (atalhos) resetada para o padrão!"
-    }
-
-    fun resetFiltersTab() {
-        updateTabletConfig {
-            it.copy(filters = com.example.driver.FilterSettings())
-        }
-        _statusToast.value = "Aba Filters resetada (Modo Raw PC 0ms)!"
-    }
-
-    fun resetOutputTab() {
-        displayManager.refreshDisplays()
-        val disp = displayManager.getDisplayOrDefault(0)
-        updateTabletConfig {
-            it.copy(
-                dpiMode = com.example.driver.DpiNormalizationMode.AUTO,
-                manualDpiX = disp.xdpi.toInt().coerceIn(72, 1200),
-                manualDpiY = disp.ydpi.toInt().coerceIn(72, 1200),
-                outputMode = com.example.driver.OutputMode.ABSOLUTE,
-                relativeSensitivity = 1.4f,
-                targetDisplayId = 0,
-                targetAppPackage = null
-            )
-        }
-        _statusToast.value = "Aba Output resetada para o padrão de fábrica!"
-    }
-
-    fun resetAllTabs() {
-        displayManager.refreshDisplays()
-        val disp = displayManager.getDisplayOrDefault(0)
-        updateTabletConfig { current ->
-            TabletConfig(
-                slotId = current.slotId,
-                profileId = current.profileId,
-                manualDpiX = disp.xdpi.toInt().coerceIn(72, 1200),
-                manualDpiY = disp.ydpi.toInt().coerceIn(72, 1200)
-            )
-        }
-        _statusToast.value = "Todas as abas resetadas para o padrão de fábrica!"
-    }
+    fun resetFiltersTab() = updateTabletConfig { it.copy(filters = com.example.driver.FilterSettings()) }
 
     fun activateAutoDpi() {
         displayManager.refreshDisplays()
         val disp = displayManager.getDisplayOrDefault(_tabletConfig.value.targetDisplayId)
         updateTabletConfig {
-            it.copy(
-                dpiMode = com.example.driver.DpiNormalizationMode.AUTO,
-                manualDpiX = disp.xdpi.toInt().coerceIn(72, 1200),
-                manualDpiY = disp.ydpi.toInt().coerceIn(72, 1200)
-            )
+            it.copy(dpiMode = com.example.driver.DpiNormalizationMode.AUTO, manualDpiX = disp.xdpi.toInt().coerceIn(72, 1200), manualDpiY = disp.ydpi.toInt().coerceIn(72, 1200))
         }
-        _statusToast.value = "DPI Automática ativada (${disp.xdpi.toInt()}×${disp.ydpi.toInt()} DPI · pressão preservada)"
+        _statusToast.value = "DPI Automática ativada (${disp.xdpi.toInt()} DPI)"
     }
 
     fun refreshUsbAndDisplays() {
         usbCoordinator.refreshConnectedDevices()
         displayManager.refreshDisplays()
         cursorOverlayManager.refreshOverlayPermission()
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching { hubManager.loadLaunchableApps() }
-        }
+        otgPowerController.refreshTelemetry()
+        viewModelScope.launch(Dispatchers.IO) { runCatching { hubManager.loadLaunchableApps() } }
     }
 
     fun requestUsbPermission(deviceKey: String) {
-        runCatching {
-            usbCoordinator.requestPermissionByKey(deviceKey, _selectedSlot.value)
-        }.onFailure { t ->
-            _errorPopup.value = AppErrorReport(
-                errorName = t.javaClass.simpleName,
-                reason = "Falha ao solicitar permissão USB: ${t.message}"
-            )
-        }
+        runCatching { usbCoordinator.requestPermissionByKey(deviceKey, _selectedSlot.value) }
     }
 
-    fun assignHubDevice(slotId: HubSlotId, deviceKey: String?, deviceName: String) {
+    fun assignHubDevice(slotId: HubSlotId, deviceKey: String?, deviceName: String) =
         hubManager.assignPhysicalDevice(slotId, deviceKey, deviceName)
-    }
 
-    fun assignHubCombinedDevices(
-        slotId: HubSlotId,
-        primaryKey: String?,
-        primaryName: String,
-        secondaryKey: String?,
-        secondaryName: String?
-    ) {
+    fun assignHubCombinedDevices(slotId: HubSlotId, primaryKey: String?, primaryName: String, secondaryKey: String?, secondaryName: String?) =
         hubManager.assignCombinedDevices(slotId, primaryKey, primaryName, secondaryKey, secondaryName)
-        _statusToast.value = if (secondaryKey != null) {
-            "Modo combinado ativo em ${slotId.label}: $primaryName + $secondaryName"
-        } else {
-            "${slotId.label}: $primaryName"
-        }
-    }
 
-    fun assignHubTargetApp(slotId: HubSlotId, appEntry: InstalledAppEntry?) {
+    fun assignHubTargetApp(slotId: HubSlotId, appEntry: InstalledAppEntry?) =
         hubManager.assignTargetApp(slotId, appEntry)
-    }
 
     fun importCustomCursor(context: Context, slotId: HubSlotId, uri: Uri) {
         viewModelScope.launch {
@@ -602,101 +537,40 @@ class KodaViewModel(application: Application) : AndroidViewModel(application) {
                 if (engineState.value.isActive) {
                     withContext(Dispatchers.IO) {
                         if (cursorSnapshot.value.mode == CursorRenderMode.NATIVE) {
-                            val nativeOk = engineClient.sendCustomPointerIcon(decoded.bitmap, decoded.hotspotX, decoded.hotspotY)
-                            cursorOverlayManager.setNativeHookApplied(nativeOk)
+                            val ok = engineClient.sendCustomPointerIcon(decoded.bitmap, decoded.hotspotX, decoded.hotspotY)
+                            cursorOverlayManager.setNativeHookApplied(ok)
                         } else {
                             engineClient.hideNativePointer(true)
                         }
                     }
                 }
-                val chLabel = if (slotId.cursorChannel() == 2) "Canal 2 (Mouse 2 + Mesa 2)" else "Canal 1 (Mouse 1 + Mesa 1)"
-                _statusToast.value = "Cursor ${decoded.sourceFormat} unificado em $chLabel (ponta ${decoded.hotspotX.toInt()},${decoded.hotspotY.toInt()})"
+                _statusToast.value = "Cursor ${decoded.sourceFormat} aplicado em ${slotId.label}"
             } else {
-                _errorPopup.value = AppErrorReport(
-                    errorName = "CursorDecodeException",
-                    reason = "Não foi possível decodificar '$fileName'. Selecione um arquivo .cur, .ani ou .png válido."
-                )
+                _errorPopup.value = AppErrorReport("CursorDecodeException", "Não foi possível decodificar '$fileName'. Selecione .cur, .ani ou .png válido.")
             }
         }
     }
 
-    fun clearCustomCursor(slotId: HubSlotId) {
-        hubManager.assignCustomCursor(slotId, null, null)
-        if (engineState.value.isActive) {
-            viewModelScope.launch(Dispatchers.IO) {
-                if (cursorOverlayManager.snapshot.value.activeCursor == null) {
-                    engineClient.hideNativePointer(false)
-                }
-            }
-        }
-    }
-
-    fun updateSlotCursorHotspot(slotId: HubSlotId, hotspotX: Float, hotspotY: Float) {
+    fun clearCustomCursor(slotId: HubSlotId) = hubManager.assignCustomCursor(slotId, null, null)
+    fun updateSlotCursorHotspot(slotId: HubSlotId, hotspotX: Float, hotspotY: Float) =
         hubManager.updateSlotCursorHotspot(slotId, hotspotX, hotspotY)
-    }
-
-    fun setCursorRenderMode(mode: CursorRenderMode) {
-        cursorOverlayManager.setRenderMode(mode)
-        val active = cursorOverlayManager.snapshot.value.activeCursor
-        if (engineState.value.isActive) {
-            viewModelScope.launch(Dispatchers.IO) {
-                if (mode == CursorRenderMode.NATIVE && active != null) {
-                    engineClient.hideNativePointer(false)
-                    val ok = engineClient.sendCustomPointerIcon(active.bitmap, active.hotspotX, active.hotspotY)
-                    cursorOverlayManager.setNativeHookApplied(ok)
-                } else if (mode == CursorRenderMode.SIMULATED && active != null) {
-                    engineClient.hideNativePointer(true)
-                } else {
-                    engineClient.hideNativePointer(false)
-                }
-            }
-        }
-    }
-
-    fun setCursorScale(scale: Float) {
-        cursorOverlayManager.setCursorScale(scale)
-    }
-
-    fun refreshOverlayPermission() {
-        cursorOverlayManager.refreshOverlayPermission()
-    }
+    fun setCursorRenderMode(mode: CursorRenderMode) = cursorOverlayManager.setRenderMode(mode)
+    fun setCursorScale(scale: Float) = cursorOverlayManager.setCursorScale(scale)
+    fun refreshOverlayPermission() = cursorOverlayManager.refreshOverlayPermission()
 
     fun grantOverlayViaAdb() {
         viewModelScope.launch {
-            val ok = withContext(Dispatchers.IO) {
-                engineClient.grantOverlayPermissionViaAdb()
-            }
+            withContext(Dispatchers.IO) { engineClient.grantOverlayPermissionViaAdb() }
             cursorOverlayManager.refreshOverlayPermission()
-            _statusToast.value = if (ok || cursorOverlayManager.snapshot.value.overlayPermissionGranted) {
-                "Permissão de cursor global por cima de tudo ativada!"
-            } else {
-                "Ative a permissão 'Sobrepor a outros apps' nas configurações do sistema."
-            }
         }
     }
 
-    fun updateLocalCursorPreview(x: Float, y: Float, visible: Boolean = true, fromTablet: Boolean = false) {
-        cursorOverlayManager.updateCursorPosition(x, y, visible, fromTablet)
-    }
-
-    fun toggleSimulatedAppClosed(packageName: String, label: String) {
-        hubManager.toggleSimulatedAppClosed(packageName, label)
-    }
-
-    fun dismissCoopBanner() {
-        hubManager.dismissCoopBanner()
-    }
-
-    fun clearToast() {
-        _statusToast.value = null
-    }
+    fun clearToast() { _statusToast.value = null }
 
     private fun resolveFileName(context: Context, uri: Uri): String {
-        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-            if (idx >= 0 && cursor.moveToFirst()) {
-                return cursor.getString(idx)
-            }
+        context.contentResolver.query(uri, null, null, null, null)?.use { c ->
+            val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0 && c.moveToFirst()) return c.getString(idx)
         }
         return uri.lastPathSegment ?: "cursor.png"
     }
@@ -707,24 +581,10 @@ class KodaViewModel(application: Application) : AndroidViewModel(application) {
         val disp = displayManager.getDisplayOrDefault(cfg.targetDisplayId)
         val effectiveRot = if (disp.rotationDeg != 0 || rotDeg == 0) disp.rotationDeg else rotDeg
         val effectiveDisp = disp.copy(rotationDeg = effectiveRot)
-        usbCoordinator.updateMouseDisplayBounds(
-            widthPx = effectiveDisp.widthPx.toFloat(),
-            heightPx = effectiveDisp.heightPx.toFloat()
-        )
-        if (cfg.slotId != TabletSlotId.MESA_2) {
-            cursorOverlayManager.syncTabletMatrixConfig(cfg, profile, effectiveDisp)
-        }
+        usbCoordinator.updateMouseDisplayBounds(effectiveDisp.widthPx.toFloat(), effectiveDisp.heightPx.toFloat())
+        if (cfg.slotId != TabletSlotId.MESA_2) cursorOverlayManager.syncTabletMatrixConfig(cfg, profile, effectiveDisp)
         val pipeline = if (cfg.slotId == TabletSlotId.MESA_2) pipeline2 else pipeline1
-        pipeline.updateConfiguration(
-            newConfig = cfg,
-            profile = profile,
-            parser = parser,
-            displayWidth = effectiveDisp.widthPx.toFloat(),
-            displayHeight = effectiveDisp.heightPx.toFloat(),
-            displayRotationDeg = effectiveRot,
-            displayXdpi = effectiveDisp.xdpi,
-            displayYdpi = effectiveDisp.ydpi
-        )
+        pipeline.updateConfiguration(cfg, profile, parser, effectiveDisp.widthPx.toFloat(), effectiveDisp.heightPx.toFloat(), effectiveRot, effectiveDisp.xdpi, effectiveDisp.ydpi)
     }
 
     override fun onCleared() {
@@ -736,9 +596,7 @@ class KodaViewModel(application: Application) : AndroidViewModel(application) {
         fun factory(application: Application): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
-                override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                    return KodaViewModel(application) as T
-                }
+                override fun <T : ViewModel> create(modelClass: Class<T>): T = KodaViewModel(application) as T
             }
     }
 }

@@ -138,10 +138,19 @@ class TabletPipeline(
             tabletHeightMm = profile.heightMm
         )
 
+        val effectiveMaxPressure = if (newConfig.pressureLevelPreset != PressureLevelPreset.AUTO) {
+            newConfig.pressureLevelPreset.maxRaw
+        } else {
+            profile.maxPressure.coerceAtLeast(1023)
+        }
+        val isUniversal = profile.id == "generic_hid" || parser is GenericHidDigitizerParser
+
         _telemetry.value = _telemetry.value.copy(
             activeProfileName = profile.name,
             brand = parser.brand,
-            maxNativePressure = profile.maxPressure,
+            targetReportRateHz = profile.pollingRateHz.coerceAtLeast(300),
+            maxNativePressure = effectiveMaxPressure,
+            isUniversalFallbackActive = isUniversal,
             effectiveRotationDeg = matrix.effectiveRotationDeg,
             effectiveDpiX = effDpiX,
             effectiveDpiY = effDpiY,
@@ -233,9 +242,14 @@ class TabletPipeline(
                         scratchScreenXY[1] = relCursorY
                     }
 
-                    val curvedPressure = pressureLut.lookup(
-                        scratchReport.rawPressure,
+                    val effectiveRawMaxP = if (config.pressureLevelPreset != PressureLevelPreset.AUTO) {
+                        config.pressureLevelPreset.maxRaw
+                    } else {
                         scratchReport.maxPressure
+                    }
+                    val curvedPressure = pressureLut.lookup(
+                        scratchReport.rawPressure.coerceIn(0, effectiveRawMaxP),
+                        effectiveRawMaxP
                     )
                     val effectivePressure = if (scratchReport.isTipDown) {
                         curvedPressure.coerceAtLeast(0.02f)
@@ -403,10 +417,11 @@ class TabletPipeline(
                             lastScreenX = scratchScreenXY[0],
                             lastScreenY = scratchScreenXY[1],
                             lastRawPressure = scratchReport.rawPressure,
-                            maxNativePressure = scratchReport.maxPressure,
+                            maxNativePressure = effectiveRawMaxP,
                             lastCurvedPressure = effectivePressure,
                             lastTiltX = scratchReport.tiltXDeg,
                             lastTiltY = scratchReport.tiltYDeg,
+                            lastPenRotationDeg = scratchReport.penRotationDeg,
                             isPenInRange = scratchReport.isHovering,
                             isTipDown = scratchReport.isTipDown,
                             effectiveRotationDeg = matrix.effectiveRotationDeg,

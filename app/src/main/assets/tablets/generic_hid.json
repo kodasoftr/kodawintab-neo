@@ -1,0 +1,21 @@
+{
+  "id": "generic_hid",
+  "name": "Koda Drive Mesa Universal",
+  "brand": "Universal",
+  "vendorId": 0,
+  "productIds": [],
+  "widthMm": 200.0,
+  "heightMm": 125.0,
+  "maxX": 32767,
+  "maxY": 32767,
+  "maxPressure": 16383,
+  "lpi": 5080,
+  "pollingRateHz": 320,
+  "interfaceNumber": 0,
+  "endpointAddress": 129,
+  "parserType": "GENERIC_HID",
+  "initControlTransfers": [],
+  "expressKeysCount": 8,
+  "supportsTilt": true,
+  "isPenDisplay": false
+}

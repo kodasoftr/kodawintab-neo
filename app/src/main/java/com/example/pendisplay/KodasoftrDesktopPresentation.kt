@@ -12,6 +12,7 @@ import android.graphics.Typeface
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
@@ -27,7 +28,8 @@ import java.util.Locale
 
 /**
  * Kodasoftr Desktop Environment projected exclusively onto the Pen Display VirtualDisplay
- * via android.app.Presentation, leaving the phone screen completely free.
+ * via android.app.Presentation, featuring the 1.8s "kodasoft® / brasil" Boot Intro and
+ * live 2nd-monitor Hz · FPS · FrameTime sync telemetry on the taskbar.
  */
 class KodasoftrDesktopPresentation(
     outerContext: Context,
@@ -42,13 +44,25 @@ class KodasoftrDesktopPresentation(
     private var clockView: TextView? = null
     private var statusBadgeView: TextView? = null
     private var menuVisible = false
+    private var lastSyncedHz: Float = display.refreshRate
+    private var lastSyncedFps: Float = display.refreshRate
+    private var lastSyncedFrameMs: Float = if (display.refreshRate > 0f) 1000f / display.refreshRate else 16.67f
 
     private val clockHandler = Handler(Looper.getMainLooper())
     private val timeFormatter = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
     private val clockRunnable = object : Runnable {
         override fun run() {
             clockView?.text = timeFormatter.format(Date())
-            clockHandler.postDelayed(this, 1000L)
+            statusBadgeView?.text = String.format(
+                Locale.US,
+                "D#%d · %s · %.0fHz / %.0f FPS (%.1fms)",
+                display.displayId,
+                resolutionLabel,
+                lastSyncedHz,
+                lastSyncedFps,
+                lastSyncedFrameMs
+            )
+            clockHandler.postDelayed(this, 500L)
         }
     }
 
@@ -69,7 +83,6 @@ class KodasoftrDesktopPresentation(
             )
         )
 
-        // Expandable Kodasoftr Start App Menu (above taskbar)
         val menu = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#EE14182B"))
@@ -84,7 +97,6 @@ class KodasoftrDesktopPresentation(
         }
         root.addView(menu, menuParams)
 
-        // Bottom Kodasoftr Taskbar
         val taskbar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -137,12 +149,19 @@ class KodasoftrDesktopPresentation(
 
     override fun onStart() {
         super.onStart()
+        desktopCanvasView?.restartBootIntro()
         clockHandler.removeCallbacks(clockRunnable)
         clockHandler.post(clockRunnable)
     }
 
     fun updateStylusCursor(normX: Float, normY: Float, pressure: Float, isDown: Boolean) {
         desktopCanvasView?.updateStylus(normX, normY, pressure, isDown)
+    }
+
+    fun updateDisplaySyncStats(hz: Float, fps: Float, frameTimeMs: Float) {
+        lastSyncedHz = hz
+        lastSyncedFps = fps
+        lastSyncedFrameMs = frameTimeMs
     }
 
     fun refreshAppMenu() {
@@ -211,6 +230,9 @@ class KodasoftrDesktopPresentation(
     ) : View(context) {
 
         private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val introBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0B0D12")
+        }
         private val cardPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb(180, 19, 20, 36)
         }
@@ -219,7 +241,7 @@ class KodasoftrDesktopPresentation(
             strokeWidth = 1.5f
         }
         private val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(220, 243, 244, 251)
+            color = Color.argb(225, 243, 244, 251)
             textSize = 48f
             typeface = Typeface.DEFAULT_BOLD
             textAlign = Paint.Align.CENTER
@@ -230,6 +252,34 @@ class KodasoftrDesktopPresentation(
             typeface = Typeface.MONOSPACE
             textAlign = Paint.Align.CENTER
         }
+        private val introBrandPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 72f
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+        private val introCountryPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#00E5FF")
+            textSize = 26f
+            letterSpacing = 0.25f
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+            textAlign = Paint.Align.CENTER
+        }
+        private val introLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#00E5FF")
+            strokeWidth = 3f
+        }
+        private val introLogoPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        private val introRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#00E5FF")
+            style = Paint.Style.STROKE
+            strokeWidth = 4f
+        }
+        private val introLogoBitmap = runCatching {
+            val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = 2 }
+            android.graphics.BitmapFactory.decodeResource(context.resources, com.example.R.drawable.wintab_app_icon, opts)
+        }.getOrNull()
+
         private val cursorRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#00E676")
             style = Paint.Style.STROKE
@@ -245,6 +295,12 @@ class KodasoftrDesktopPresentation(
         private var stylusNormY = 0.5f
         private var stylusPressure = 0f
         private var stylusDown = false
+        private var bootStartMs = SystemClock.uptimeMillis()
+
+        fun restartBootIntro() {
+            bootStartMs = SystemClock.uptimeMillis()
+            invalidate()
+        }
 
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
             super.onSizeChanged(w, h, oldw, oldh)
@@ -283,6 +339,43 @@ class KodasoftrDesktopPresentation(
             val w = width.toFloat().coerceAtLeast(1f)
             val h = height.toFloat().coerceAtLeast(1f)
 
+            val elapsedMs = SystemClock.uptimeMillis() - bootStartMs
+            if (elapsedMs < 3400L) {
+                val progress = (elapsedMs / 3400f).coerceIn(0f, 1f)
+                canvas.drawRect(0f, 0f, w, h, introBgPaint)
+                if (progress < 0.48f) {
+                    val s1 = (progress / 0.48f).coerceIn(0f, 1f)
+                    val alphaFade = if (s1 > 0.78f) ((1f - s1) / 0.22f).coerceIn(0f, 1f) else 1f
+                    introBrandPaint.alpha = (255 * alphaFade).toInt()
+                    introCountryPaint.alpha = (230 * alphaFade).toInt()
+                    introLinePaint.alpha = (200 * alphaFade).toInt()
+                    canvas.drawText("kodasoft®", w * 0.5f, h * 0.48f, introBrandPaint)
+                    canvas.drawText("brasil", w * 0.5f, h * 0.48f + 42f, introCountryPaint)
+                    val lineHalf = (w * 0.16f) * s1
+                    canvas.drawLine(w * 0.5f - lineHalf, h * 0.48f + 64f, w * 0.5f + lineHalf, h * 0.48f + 64f, introLinePaint)
+                } else {
+                    val s2 = ((progress - 0.48f) / 0.52f).coerceIn(0f, 1f)
+                    val fadeIn = (s2 / 0.22f).coerceIn(0f, 1f)
+                    val fadeOut = if (s2 > 0.80f) ((1f - s2) / 0.20f).coerceIn(0f, 1f) else 1f
+                    val a = (255 * fadeIn * fadeOut).toInt().coerceIn(0, 255)
+                    val logoR = 54f
+                    val logoCy = h * 0.43f
+                    val logoRect = RectF(w * 0.5f - logoR, logoCy - logoR, w * 0.5f + logoR, logoCy + logoR)
+                    introRingPaint.alpha = a
+                    canvas.drawCircle(w * 0.5f, logoCy, logoR + 12f, introRingPaint)
+                    if (introLogoBitmap != null && !introLogoBitmap.isRecycled) {
+                        introLogoPaint.alpha = a
+                        canvas.drawBitmap(introLogoBitmap, null, logoRect, introLogoPaint)
+                    }
+                    introBrandPaint.textSize = 54f
+                    introBrandPaint.alpha = a
+                    canvas.drawText("kodawintab neo", w * 0.5f, logoCy + logoR + 68f, introBrandPaint)
+                    introBrandPaint.textSize = 72f
+                }
+                postInvalidateOnAnimation()
+                return
+            }
+
             if (bgPaint.shader == null) {
                 bgPaint.shader = LinearGradient(
                     0f, 0f, w, h,
@@ -305,19 +398,17 @@ class KodasoftrDesktopPresentation(
                 y += step
             }
 
-            // Center Kodasoftr Studio badge
-            badgeRect.set(w * 0.5f - 260f, h * 0.42f - 70f, w * 0.5f + 260f, h * 0.42f + 70f)
+            badgeRect.set(w * 0.5f - 280f, h * 0.42f - 70f, w * 0.5f + 280f, h * 0.42f + 70f)
             canvas.drawRoundRect(badgeRect, 24f, 24f, cardPaint)
 
             canvas.drawText("KODASOFTR DESKTOP", w * 0.5f, h * 0.42f - 8f, titlePaint)
             canvas.drawText(
-                "Pen Display #$displayId · $resolutionLabel · 8192 WinTab",
+                "Pen Display #$displayId · $resolutionLabel · 16K WinTab",
                 w * 0.5f,
                 h * 0.42f + 30f,
                 subPaint
             )
 
-            // Live Stylus crosshair
             val cx = stylusNormX * w
             val cy = stylusNormY * h
             val ringRadius = 12f + stylusPressure * 24f

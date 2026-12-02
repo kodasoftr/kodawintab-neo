@@ -1,0 +1,21 @@
+{
+  "id": "gaomon_m10k_pro",
+  "name": "Gaomon M10K Pro / S620",
+  "brand": "Gaomon",
+  "vendorId": 9580,
+  "productIds": [110, 108, 101],
+  "widthMm": 254.0,
+  "heightMm": 158.8,
+  "maxX": 50800,
+  "maxY": 31760,
+  "maxPressure": 8191,
+  "lpi": 5080,
+  "pollingRateHz": 266,
+  "interfaceNumber": 0,
+  "endpointAddress": 129,
+  "parserType": "UCLOGIC",
+  "initControlTransfers": [],
+  "expressKeysCount": 10,
+  "supportsTilt": true,
+  "isPenDisplay": false
+}

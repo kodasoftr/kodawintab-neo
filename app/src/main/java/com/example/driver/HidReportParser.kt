@@ -68,13 +68,15 @@ class UgeeS640Parser(
                 (status and 0x0F) != 0
             )
 
+        val dynMaxP = if (rawP > maxPressure && rawP <= 16383) 16383 else maxPressure
+
         out.valid = true
         out.maxX = maxX
         out.maxY = maxY
-        out.maxPressure = maxPressure
+        out.maxPressure = dynMaxP
         out.rawX = rawX.coerceIn(0, maxX)
         out.rawY = rawY.coerceIn(0, maxY)
-        out.rawPressure = rawP.coerceIn(0, maxPressure)
+        out.rawPressure = rawP.coerceIn(0, dynMaxP)
         out.isHovering = inRange
         out.isTipDown = inRange && ((status and 0x01) != 0 || rawP > 0)
         out.barrelButton1 = inRange && (status and 0x02) != 0
@@ -91,19 +93,23 @@ class UgeeS640Parser(
             out.tiltXDeg = 0f
             out.tiltYDeg = 0f
         }
+        out.penRotationDeg = if (length >= 12) {
+            val rotRaw = (packet[10].toInt() and 0xFF) or ((packet[11].toInt() and 0xFF) shl 8)
+            (rotRaw % 360).toFloat()
+        } else 0f
         return true
     }
 }
 
 /**
- * Parser for Wacom Intuos / One (CTL-472 / CTL-4100 / CTH series, VID 0x056A).
+ * Parser for Wacom Intuos / One / Pro Pen 3 (CTL / CTH / PTH / Cintiq series, VID 0x056A).
  */
 class WacomParser(
     private val maxX: Int = 15200,
     private val maxY: Int = 9500,
     private val maxPressure: Int = 4095
 ) : HidReportParser {
-    override val name: String = "Wacom Intuos / One"
+    override val name: String = "Wacom Intuos / Pro Pen 3"
     override val brand: TabletBrand = TabletBrand.WACOM
 
     override fun parse(packet: ByteArray, length: Int, out: TabletReport): Boolean {
@@ -129,7 +135,7 @@ class WacomParser(
         val rawP: Int
 
         if (reportId == 0x10 && length >= 10) {
-            // 24-bit extended coordinates on newer Intuos
+            // 24-bit extended coordinates on Intuos Pro / Cintiq Pro
             rawX = (packet[2].toInt() and 0xFF) or
                 ((packet[3].toInt() and 0xFF) shl 8) or
                 ((packet[4].toInt() and 0xFF) shl 16)
@@ -144,14 +150,15 @@ class WacomParser(
         }
         val explicitlyOut = status == 0x00 && rawP == 0
         val inRange = !explicitlyOut && ((status and 0x20) != 0 || (status and 0x80) != 0 || rawP > 0 || (status and 0x0F) != 0)
+        val dynMaxP = if (rawP > maxPressure && rawP <= 16383) 16383 else maxPressure
 
         out.valid = true
         out.maxX = maxX
         out.maxY = maxY
-        out.maxPressure = maxPressure
+        out.maxPressure = dynMaxP
         out.rawX = rawX.coerceIn(0, maxX)
         out.rawY = rawY.coerceIn(0, maxY)
-        out.rawPressure = rawP.coerceIn(0, maxPressure)
+        out.rawPressure = rawP.coerceIn(0, dynMaxP)
         out.isHovering = inRange
         out.isTipDown = inRange && ((status and 0x01) != 0 || rawP > 0)
         out.barrelButton1 = inRange && (status and 0x02) != 0
@@ -160,9 +167,14 @@ class WacomParser(
         if (reportId == 0x10 && length >= 12) {
             out.tiltXDeg = packet[10].toInt().toFloat().coerceIn(-60f, 60f)
             out.tiltYDeg = packet[11].toInt().toFloat().coerceIn(-60f, 60f)
+            out.penRotationDeg = if (length >= 14) {
+                val rot = (packet[12].toInt() and 0xFF) or ((packet[13].toInt() and 0xFF) shl 8)
+                (rot % 360).toFloat()
+            } else 0f
         } else {
             out.tiltXDeg = 0f
             out.tiltYDeg = 0f
+            out.penRotationDeg = 0f
         }
         out.expressKeyMask = 0
         out.isExpressKeyFrame = false
@@ -171,7 +183,7 @@ class WacomParser(
 }
 
 /**
- * Parser for Huion / UC-Logic / Gaomon / Parblo / Bosto tablets (VID 0x256C / 0x5543 / 0x2179 / 0x21A9).
+ * Parser for Huion PenTech 4.0 / UC-Logic / Gaomon / Parblo / Artisul tablets (VID 0x256C / 0x5543 / 0x2179 / 0x21A9).
  */
 class HuionParser(
     private val maxX: Int = 32000,
@@ -180,7 +192,7 @@ class HuionParser(
     private val bit5IsEraser: Boolean = true,
     override val brand: TabletBrand = TabletBrand.HUION
 ) : HidReportParser {
-    override val name: String = if (brand == TabletBrand.UCLOGIC) "UC-Logic / Gaomon / Parblo" else "Huion UC-Logic"
+    override val name: String = if (brand == TabletBrand.UCLOGIC) "UC-Logic / Gaomon / Parblo" else "Huion PenTech 4.0 / UC-Logic"
 
     override fun parse(packet: ByteArray, length: Int, out: TabletReport): Boolean {
         if (length < 8) return false
@@ -218,14 +230,15 @@ class HuionParser(
                 rawP > 0 ||
                 (status != 0x00 && (rawX > 0 || rawY > 0))
             )
+        val dynMaxP = if (rawP > maxPressure && rawP <= 16383) 16383 else maxPressure
 
         out.valid = true
         out.maxX = maxX
         out.maxY = maxY
-        out.maxPressure = maxPressure
+        out.maxPressure = dynMaxP
         out.rawX = rawX.coerceIn(0, maxX)
         out.rawY = rawY.coerceIn(0, maxY)
-        out.rawPressure = rawP.coerceIn(0, maxPressure)
+        out.rawPressure = rawP.coerceIn(0, dynMaxP)
         out.isHovering = inRange
         out.isTipDown = inRange && ((status and 0x01) != 0 || rawP > 0)
         out.barrelButton1 = inRange && (status and 0x02) != 0
@@ -233,6 +246,7 @@ class HuionParser(
         out.isEraser = inRange && ((bit5IsEraser && (status and 0x20) != 0) || (status and 0x08) != 0)
         out.expressKeyMask = 0
         out.isExpressKeyFrame = false
+        out.penRotationDeg = 0f
 
         if (length >= 12) {
             out.tiltXDeg = packet[10].toInt().toFloat().coerceIn(-60f, 60f)
@@ -257,7 +271,7 @@ class VeikkParser(
     private val maxY: Int = 32767,
     private val maxPressure: Int = 8191
 ) : HidReportParser {
-    override val name: String = "Veikk S640 / A30 Dedicado"
+    override val name: String = "Veikk S640 / A30 / VK Dedicado"
     override val brand: TabletBrand = TabletBrand.VEIKK
 
     override fun parse(packet: ByteArray, length: Int, out: TabletReport): Boolean {
@@ -296,14 +310,15 @@ class VeikkParser(
                 rawP > 0 ||
                 (status and 0x0F) != 0
             )
+        val dynMaxP = if (rawP > maxPressure && rawP <= 16383) 16383 else maxPressure
 
         out.valid = true
         out.maxX = maxX
         out.maxY = maxY
-        out.maxPressure = maxPressure
+        out.maxPressure = dynMaxP
         out.rawX = rawX.coerceIn(0, maxX)
         out.rawY = rawY.coerceIn(0, maxY)
-        out.rawPressure = rawP.coerceIn(0, maxPressure)
+        out.rawPressure = rawP.coerceIn(0, dynMaxP)
         out.isHovering = inRange
         out.isTipDown = inRange && ((status and 0x01) != 0 || rawP > 0)
         out.barrelButton1 = inRange && (status and 0x02) != 0
@@ -311,6 +326,7 @@ class VeikkParser(
         out.isEraser = inRange && (status and 0x08) != 0
         out.expressKeyMask = 0
         out.isExpressKeyFrame = false
+        out.penRotationDeg = 0f
 
         if (length >= 10) {
             out.tiltXDeg = packet[8].toInt().toFloat().coerceIn(-60f, 60f)
@@ -324,7 +340,7 @@ class VeikkParser(
 }
 
 /**
- * Parser for XP-Pen Star / Deco series (VID 0x28BD).
+ * Parser for XP-Pen Star / Deco / Artist X3 Pro 16K series (VID 0x28BD).
  */
 class XpPenParser(
     maxX: Int = 32767,
@@ -332,7 +348,7 @@ class XpPenParser(
     maxPressure: Int = 8191
 ) : HidReportParser {
     private val delegate = UgeeS640Parser(maxX, maxY, maxPressure)
-    override val name: String = "XP-Pen Star / Deco"
+    override val name: String = "XP-Pen X3 Pro / Star / Deco"
     override val brand: TabletBrand = TabletBrand.XP_PEN
 
     override fun parse(packet: ByteArray, length: Int, out: TabletReport): Boolean =
@@ -349,7 +365,9 @@ data class HidDigitizerLayout(
     val logicalMaxX: Int = 32767,
     val logicalMaxY: Int = 32767,
     val logicalMaxPressure: Int = 8191,
-    val hasDigitizerUsagePage: Boolean = false
+    val hasDigitizerUsagePage: Boolean = false,
+    val supportsTilt: Boolean = false,
+    val supportsRotation: Boolean = false
 )
 
 object HidDescriptorDecoder {
@@ -360,6 +378,8 @@ object HidDescriptorDecoder {
     fun decode(rawDescriptors: ByteArray?): HidDigitizerLayout {
         if (rawDescriptors == null || rawDescriptors.isEmpty()) return HidDigitizerLayout()
         var hasDigitizer = false
+        var supportsTilt = false
+        var supportsRotation = false
         var currentUsagePage = 0
         var lastUsage = 0
         var maxX = 0
@@ -394,6 +414,10 @@ object HidDescriptorDecoder {
                 }
                 0x08 -> { // Local Usage
                     lastUsage = value
+                    if (currentUsagePage == 0x0D) {
+                        if (value == 0x3D || value == 0x3E) supportsTilt = true
+                        if (value == 0x41) supportsRotation = true
+                    }
                 }
                 0x24 -> { // Logical Maximum (16-bit 0x26 or 32-bit 0x27)
                     if (value in 1024..262144) {
@@ -426,18 +450,20 @@ object HidDescriptorDecoder {
             logicalMaxX = finalX,
             logicalMaxY = finalY,
             logicalMaxPressure = finalP,
-            hasDigitizerUsagePage = hasDigitizer
+            hasDigitizerUsagePage = hasDigitizer,
+            supportsTilt = supportsTilt,
+            supportsRotation = supportsRotation
         )
     }
 }
 
 /**
- * Generic HID Digitizer fallback parser for non-catalogued tablets + 4-corner calibration support.
+ * Koda Drive Mesa Universal fallback parser for non-catalogued tablets + 4-corner calibration support.
  */
 class GenericHidDigitizerParser(
     private val layout: HidDigitizerLayout = HidDigitizerLayout()
 ) : HidReportParser {
-    override val name: String = "HID Digitizer Genérico"
+    override val name: String = "Koda Drive Mesa Universal"
     override val brand: TabletBrand = TabletBrand.GENERIC
 
     private var calMinX = 0
@@ -482,14 +508,15 @@ class GenericHidDigitizerParser(
         val spanX = (calMaxX - calMinX).coerceAtLeast(1)
         val spanY = (calMaxY - calMinY).coerceAtLeast(1)
         val explicitlyOut = status == 0xC0 || (status == 0x00 && rawP == 0)
+        val dynMaxP = if (rawP > layout.logicalMaxPressure && rawP <= 16383) 16383 else layout.logicalMaxPressure
 
         out.valid = true
         out.maxX = spanX
         out.maxY = spanY
-        out.maxPressure = layout.logicalMaxPressure
+        out.maxPressure = dynMaxP
         out.rawX = (rawX - calMinX).coerceIn(0, spanX)
         out.rawY = (rawY - calMinY).coerceIn(0, spanY)
-        out.rawPressure = rawP.coerceIn(0, layout.logicalMaxPressure)
+        out.rawPressure = rawP.coerceIn(0, dynMaxP)
         out.isHovering = !explicitlyOut && (((status and 0x80) != 0 && (status and 0x40) == 0) || rawP > 0 || (status and 0x0F) != 0)
         out.isTipDown = out.isHovering && ((status and 0x01) != 0 || rawP > 0)
         out.barrelButton1 = out.isHovering && (status and 0x02) != 0
@@ -502,6 +529,10 @@ class GenericHidDigitizerParser(
             out.tiltXDeg = 0f
             out.tiltYDeg = 0f
         }
+        out.penRotationDeg = if (length >= 12) {
+            val rot = (packet[10].toInt() and 0xFF) or ((packet[11].toInt() and 0xFF) shl 8)
+            (rot % 360).toFloat()
+        } else 0f
         out.expressKeyMask = 0
         out.isExpressKeyFrame = false
         return true

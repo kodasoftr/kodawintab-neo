@@ -1,0 +1,21 @@
+{
+  "id": "xppen_deco_pro_gen2_16k",
+  "name": "XP-Pen Deco Pro Gen 2 (X3 Pro 16K)",
+  "brand": "XP-Pen",
+  "vendorId": 10429,
+  "productIds": [2357, 2358, 2359, 2360],
+  "widthMm": 228.6,
+  "heightMm": 152.4,
+  "maxX": 45720,
+  "maxY": 30480,
+  "maxPressure": 16383,
+  "lpi": 5080,
+  "pollingRateHz": 320,
+  "interfaceNumber": 2,
+  "endpointAddress": 131,
+  "parserType": "XP_PEN",
+  "initControlTransfers": [],
+  "expressKeysCount": 8,
+  "supportsTilt": true,
+  "isPenDisplay": false
+}

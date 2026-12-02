@@ -1,0 +1,21 @@
+{
+  "id": "huion_inspiroy_pentech4",
+  "name": "Huion Inspiroy 2 / Frego (PenTech 4.0 16K)",
+  "brand": "Huion",
+  "vendorId": 9580,
+  "productIds": [109, 110, 111, 120],
+  "widthMm": 221.0,
+  "heightMm": 138.0,
+  "maxX": 44200,
+  "maxY": 27600,
+  "maxPressure": 16383,
+  "lpi": 5080,
+  "pollingRateHz": 320,
+  "interfaceNumber": 0,
+  "endpointAddress": 129,
+  "parserType": "HUION",
+  "initControlTransfers": [],
+  "expressKeysCount": 8,
+  "supportsTilt": true,
+  "isPenDisplay": false
+}

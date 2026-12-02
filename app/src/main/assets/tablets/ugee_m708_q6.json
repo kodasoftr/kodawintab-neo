@@ -1,0 +1,21 @@
+{
+  "id": "ugee_m708_q6",
+  "name": "Ugee M708 V3 / Q6 Mobile",
+  "brand": "Ugee",
+  "vendorId": 10429,
+  "productIds": [2326, 2327, 2340],
+  "widthMm": 254.0,
+  "heightMm": 152.4,
+  "maxX": 50800,
+  "maxY": 30480,
+  "maxPressure": 8191,
+  "lpi": 5080,
+  "pollingRateHz": 260,
+  "interfaceNumber": 2,
+  "endpointAddress": 131,
+  "parserType": "UGEE_S640",
+  "initControlTransfers": [],
+  "expressKeysCount": 8,
+  "supportsTilt": true,
+  "isPenDisplay": false
+}
